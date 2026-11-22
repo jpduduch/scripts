@@ -2,7 +2,8 @@
 #
 # mkv-strip-tracks.sh - keeps only the movie's original-language audio and the
 # English subtitles in MKV files. Video, chapters and attachments are kept
-# untouched (nothing is re-encoded; mkvmerge just remuxes).
+# untouched (nothing is re-encoded; mkvmerge just remuxes). --sub-lang keeps
+# subtitles in other languages too.
 #
 # The original language comes from, in order:
 #   1. --lang, if given
@@ -36,6 +37,7 @@ LOOKUP=("$PY_DIR/.venv/bin/python" -I "$PY_DIR/original-language.py")
 KEEP_UND=no
 DRY_RUN=no
 LANG_ARG=""
+SUB_ARGS=()
 
 log() { printf '[mkv-strip-tracks] %s\n' "$*" >&2; }
 die() { log "ERROR: $1"; exit "${2:-1}"; }
@@ -54,6 +56,10 @@ track has the same language need no lookup.
 Options:
   -l, --lang CODE  original language, skipping the lookup (ja, jpn, pt...);
                    applies to every file given
+  -s, --sub-lang CODES
+                   subtitle languages to keep, comma-separated or repeated
+                   (e.g. pt,en); replaces the English default, so list
+                   en too if you want it
   --keep-und       also keep tracks with no language set ("und")
   -n, --dry-run    only show what would be kept and removed
   -h, --help       this text
@@ -68,6 +74,8 @@ while [ $# -gt 0 ]; do
     case "$1" in
         -l|--lang) [ $# -ge 2 ] || die "$1 needs a language code"; LANG_ARG="$2"; shift ;;
         --lang=*) LANG_ARG="${1#*=}" ;;
+        -s|--sub-lang) [ $# -ge 2 ] || die "$1 needs a language code"; SUB_ARGS+=("$2"); shift ;;
+        --sub-lang=*) SUB_ARGS+=("${1#*=}") ;;
         --keep-und) KEEP_UND=yes ;;
         -n|--dry-run) DRY_RUN=yes ;;
         -h|--help) usage; exit 0 ;;
@@ -87,8 +95,23 @@ if [ -n "$LANG_ARG" ]; then
     LANG_NAME=${line#*$'\t'}
 fi
 
+# Subtitle languages to keep: "eng en" unless --sub-lang is given.
+SUB_CODES="eng en" SUB_NAMES="English"
+if [ ${#SUB_ARGS[@]} -gt 0 ]; then
+    SUB_CODES="" SUB_NAMES=""
+    IFS=, read -r -a sub_list <<<"$(IFS=,; echo "${SUB_ARGS[*]}")"
+    for c in "${sub_list[@]}"; do
+        [ -n "$c" ] || continue
+        line=$("${LOOKUP[@]}" --code "$c") || die "unknown language: $c"
+        SUB_CODES+="${line%%$'\t'*} "
+        SUB_NAMES+="${SUB_NAMES:+, }${line#*$'\t'}"
+    done
+    [ -n "$SUB_CODES" ] || die "--sub-lang needs at least one language"
+fi
+
 # jq: decides keep/drop per track.
 #   $orig    space-separated ISO 639 codes of the original language
+#   $subs    space-separated ISO 639 codes of the subtitle languages to keep
 #   $flagged "yes" to keep exactly the audio tracks flagged as original
 #   $und     "yes" to keep tracks with no language
 JQ_DEFS='
@@ -103,14 +126,14 @@ JQ_DEFS='
     | if .type == "audio" then
         if $flagged == "yes" then .properties.flag_original == true
         else is_lang($o) end
-      else is_lang(["eng", "en"]) end
+      else is_lang($subs | split(" ") | map(select(. != ""))) end
     or ($und == "yes" and is_und);
 '
 
 # Prints "id<TAB>type<TAB>lang<TAB>keep<TAB>name" per audio/subtitle track
 # (name last: it may be empty, and read collapses consecutive tabs).
 list_tracks() {
-    jq -r --arg orig "$2" --arg flagged "$3" --arg und "$KEEP_UND" "$JQ_DEFS"'
+    jq -r --arg orig "$2" --arg flagged "$3" --arg subs "$SUB_CODES" --arg und "$KEEP_UND" "$JQ_DEFS"'
       .tracks[] | select(.type == "audio" or .type == "subtitles")
       | [.id, .type, (.properties.language_ietf // .properties.language // "und"),
          (if keep then "keep" else "drop" end), (.properties.track_name // "")]
@@ -130,6 +153,7 @@ process() {
     local info
     info=$(mkvmerge -J "$src") || { log "skip: mkvmerge could not read '$src'"; return 1; }
     log "$src"
+    log "  subtitles kept: $SUB_NAMES"
 
     # Decide the original language.
     local orig="" flagged=no

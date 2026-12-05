@@ -2,7 +2,7 @@
 #
 # Converte jogos de PS1/PS2 para .chd.
 #
-# Procura recursivamente, a partir da pasta do script:
+# Procura recursivamente, a partir da pasta indicada (ou a do script):
 #   Fase 1: cada compactado (.zip, .7z, .rar) é extraído numa pasta
 #           temporária, seus .iso/.cue viram .chd NA MESMA PASTA do
 #           compactado, e então o compactado e a pasta temporária (com
@@ -14,9 +14,27 @@
 # Se já existir um .chd com o mesmo nome, os dois são mantidos e o novo
 # recebe um número: "Jogo (1).chd", "Jogo (2).chd"...
 
-# Trabalha sempre na pasta onde este script está, não importa de onde
-# ele foi chamado.
-pasta_script="$(cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)"
+# Uso: converter_ps1_ps2.sh [PASTA | ARQUIVO]
+# PASTA: trabalha nela, recursivamente. ARQUIVO (.zip/.7z/.rar/.iso/.cue):
+# converte só esse arquivo, na pasta dele. Sem argumento, usa a pasta onde
+# este script está.
+alvo=""   # arquivo único, se foi dado um
+if [ $# -gt 1 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
+    echo "Uso: $(basename -- "$0") [PASTA | ARQUIVO]"
+    exit 1
+fi
+if [ $# -eq 1 ] && [ -f "$1" ]; then
+    case "${1,,}" in
+        *.zip|*.7z|*.rar|*.iso|*.cue) ;;
+        *) echo "Erro: tipo de arquivo não suportado: $1"; exit 1 ;;
+    esac
+    alvo="$(readlink -f -- "$1")"
+    pasta_script="$(dirname -- "$alvo")"
+elif [ $# -eq 1 ]; then
+    pasta_script="$(cd -- "$1" 2>/dev/null && pwd)" || { echo "Erro: pasta ou arquivo não encontrado: $1"; exit 1; }
+else
+    pasta_script="$(cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)"
+fi
 cd -- "$pasta_script" || { echo "Erro: não consegui entrar em $pasta_script"; exit 1; }
 
 falhas=()
@@ -38,6 +56,15 @@ achar_arquivos() {
     mapfile -d '' -t destino < <(
         find "$raiz" -path "$raiz/.git" -prune -o -type f \( "${args[@]}" \) -print0 | sort -z
     )
+}
+
+# Mantém em ARRAY só o item que corresponde ao arquivo ARQ (caminho absoluto).
+filtrar_unico() {
+    local -n arr=$1; local arq="$2" item novo=()
+    for item in "${arr[@]}"; do
+        [ "$(readlink -f -- "$item")" = "$arq" ] && novo+=("$item")
+    done
+    arr=("${novo[@]}")
 }
 
 # Dependências
@@ -87,11 +114,12 @@ nome_livre() {
 # original. Se APAGAR=1, apaga os originais convertidos com sucesso.
 # Atualiza as globais: criados, erros, falhas, pastas_tocadas.
 converter_arvore() {
-    local origem="$1" destino="$2" apagar="$3"
+    local origem="$1" destino="$2" apagar="$3" unico="$4"
     local isos cues iso cue nome base dir_cue saida pasta_saida
     local faixas faixa faltando
 
     achar_arquivos isos "$origem" iso
+    [ -n "$unico" ] && filtrar_unico isos "$unico"
     for iso in "${isos[@]}"; do
         nome="$(basename -- "$iso")"; base="${nome%.*}"
         pasta_saida="${destino:-$(dirname -- "$iso")}"
@@ -114,6 +142,7 @@ converter_arvore() {
     done
 
     achar_arquivos cues "$origem" cue
+    [ -n "$unico" ] && filtrar_unico cues "$unico"
     for cue in "${cues[@]}"; do
         nome="$(basename -- "$cue")"; base="${nome%.*}"
         dir_cue="$(dirname -- "$cue")"
@@ -177,7 +206,14 @@ echo "Pasta de trabalho: $pasta_script"
 linha
 echo "FASE 1: compactados (.zip, .7z, .rar)"
 
-achar_arquivos compactados . zip 7z rar
+if [ -z "$alvo" ]; then
+    achar_arquivos compactados . zip 7z rar
+else
+    case "${alvo,,}" in
+        *.zip|*.7z|*.rar) compactados=("$alvo") ;;
+        *) compactados=() ;;
+    esac
+fi
 
 if [ ${#compactados[@]} -eq 0 ]; then
     echo "Nenhum compactado encontrado."
@@ -227,7 +263,10 @@ done
 linha
 echo "FASE 2: convertendo arquivos soltos (.chd fica ao lado do original)"
 criados=(); erros=0
-converter_arvore . "" 1
+case "${alvo,,}" in
+    *.zip|*.7z|*.rar) echo "(pulada: arquivo único é um compactado)" ;;
+    *) converter_arvore . "" 1 "$alvo" ;;
+esac
 
 # ---------------------------------------------------------------
 # Fase 3: limpeza de pastas vazias

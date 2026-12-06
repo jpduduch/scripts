@@ -76,6 +76,10 @@ MKV_EXTS = {".mkv"}
 # OCR; a fetched subtitle in the same language replaces them.
 OCR_SUFFIX = "(OCR)"
 FFMPEG_EXTS = {".mp4", ".m4v", ".mov"}  # subtitles go in as mov_text
+# What a folder argument is searched for. Formats that cannot be embedded into
+# get <movie>.<lang>.srt beside them, as when named directly.
+VIDEO_EXTS = MKV_EXTS | FFMPEG_EXTS | {".avi", ".wmv", ".mpg", ".mpeg", ".ts", ".m2ts",
+                                       ".webm", ".flv", ".ogv"}
 # Room left over after writing a copy of the movie.
 SPACE_MARGIN = 512 * 1024 * 1024
 CACHE_FILE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "subliminal" / "cache.dbm"
@@ -501,6 +505,27 @@ def parse_language(code: str) -> Language:
         raise argparse.ArgumentTypeError(f"unknown language code: {code!r} (use e.g. pt-BR, pt, en, es)")
 
 
+def expand_movies(paths: list[Path]) -> list[Path]:
+    """Replaces each folder with the videos inside it, searched recursively.
+
+    Hidden files are skipped: they include the .<name>.embedding.<ext> copy an
+    interrupted run may leave behind.
+    """
+    movies: list[Path] = []
+    for path in paths:
+        path = path.expanduser()
+        if not path.is_dir():
+            movies.append(path)
+            continue
+        found = sorted(p for p in path.rglob("*")
+                       if p.suffix.lower() in VIDEO_EXTS and not p.name.startswith(".")
+                       and p.is_file())
+        if not found:
+            eprint(f"no video files in {path}")
+        movies.extend(found)
+    return movies
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         prog="fetch-subtitle.sh",
@@ -511,7 +536,8 @@ def main() -> int:
                f"'username = ...' and 'password = ...' lines to {CREDENTIALS_FILE} "
                f"(chmod 600).",
     )
-    ap.add_argument("movie", type=Path, nargs="+", help="movie file(s)")
+    ap.add_argument("movie", type=Path, nargs="+",
+                    help="movie file(s) or folder(s); a folder is searched recursively for videos")
     ap.add_argument("-l", "--language", type=parse_language, action="append", dest="languages",
                     help=f"subtitle language as an IETF code (pt-BR, pt, en, es...). "
                          f"Repeat for several. Default: {DEFAULT_LANGUAGE}")
@@ -532,6 +558,10 @@ def main() -> int:
     ap.add_argument("-v", "--verbose", action="store_true", help="show library logs")
     opts = ap.parse_args()
     languages = opts.languages or [Language.fromietf(DEFAULT_LANGUAGE)]
+    movies = expand_movies(opts.movie)
+    if not movies:
+        eprint("error: nothing to process")
+        return 1
 
     # Unreachable providers are expected and skipped; their tracebacks are noise.
     logging.basicConfig(level=logging.INFO if opts.verbose else logging.CRITICAL,
@@ -557,7 +587,7 @@ def main() -> int:
     ok = True
     with ProviderPool(providers=providers,
                       provider_configs=provider_configs) as pool:
-        for movie in opts.movie:
+        for movie in movies:
             # absolute(), not resolve(): a symlinked movie gets its subtitle next to
             # the link the user passed, not next to the link target.
             movie = movie.expanduser().absolute()

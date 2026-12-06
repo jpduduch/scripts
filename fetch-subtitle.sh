@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Downloads a subtitle for a movie and syncs it to the movie's audio.
+# Downloads a subtitle for a movie (or every video in a folder, recursively) and syncs it to the movie's audio.
 # Thin wrapper: runs fetch-subtitle.py with the interpreter from the shared
 # virtualenv in lib/python/.venv, so no activation step is needed.
 set -euo pipefail

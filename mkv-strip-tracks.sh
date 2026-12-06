@@ -14,7 +14,9 @@
 # The new file is written beside the original, checked, and only then replaces
 # it, so you need free space for one extra copy of the movie.
 #
-# Usage: mkv-strip-tracks.sh [options] FILE.mkv...   (see --help)
+# Usage: mkv-strip-tracks.sh [options] FILE.mkv|FOLDER...   (see --help)
+#
+# A folder is searched recursively for .mkv files.
 
 set -euo pipefail
 
@@ -44,9 +46,10 @@ die() { log "ERROR: $1"; exit "${2:-1}"; }
 
 usage() {
     cat <<HELP
-Usage: ${0##*/} [options] FILE.mkv...
+Usage: ${0##*/} [options] FILE.mkv|FOLDER...
 
 Keeps only the original-language audio and the English subtitles, in place.
+A FOLDER is searched recursively for .mkv files.
 
 The original language is taken from --lang, else from tracks the file flags
 as original, else looked up on Wikidata by the title and year in the file
@@ -269,8 +272,23 @@ process() {
     log "  done: removed $dropped track(s), $(( (before - after) / 1048576 )) MiB saved"
 }
 
-failed=0
+# Expand folders into the .mkv files inside them (recursive, sorted).
+EXPANDED=()
 for f in "${FILES[@]}"; do
+    if [ -d "$f" ]; then
+        found=0
+        while IFS= read -r -d '' m; do
+            EXPANDED+=("$m"); found=$((found + 1))
+        done < <(find "$f" -type f -iname '*.mkv' ! -name '.*.stripped.tmp.mkv' -print0 | sort -z)
+        [ "$found" -gt 0 ] || log "no .mkv files in '$f'"
+    else
+        EXPANDED+=("$f")
+    fi
+done
+[ ${#EXPANDED[@]} -gt 0 ] || die "nothing to process"
+
+failed=0
+for f in "${EXPANDED[@]}"; do
     process "$f" || failed=$((failed + 1))
 done
 [ "$failed" -eq 0 ] || { log "$failed file(s) not processed"; exit 1; }

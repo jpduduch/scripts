@@ -6,7 +6,9 @@
 #
 #   1. The drives are mounted first with usb-mount.sh, which also powers
 #      back on a drive it powered off earlier (--no-mount uses only what is
-#      already mounted). Folders given on the command line are searched
+#      already mounted). When every drive is already mounted (GNOME's
+#      automount got there first), this step is skipped. Folders given on
+#      the command line are searched
 #      instead of the drives.
 #   2. Videos are found by extension (mkv, mp4, avi, mov, m2ts, vob, ...),
 #      in every folder except hidden ones, the recycle bins and "System
@@ -96,6 +98,27 @@ parse_args() {
     DEST=$(realpath -m -- "$DEST")
 }
 
+# True when there is nothing for usb-mount.sh to do: some removable drive is
+# mounted, every filesystem on the drives is mounted (or unlocked, for an
+# encrypted one), and no drive is waiting to be powered back on.
+all_mounted() {
+    local disk dev fs any=0
+    local ports=${XDG_STATE_HOME:-$HOME/.local/state}/usb-mount/powered-off-ports
+    [[ -s $ports ]] && return 1
+    while IFS= read -r disk; do
+        while IFS=$'\t' read -r dev fs; do
+            case $fs in
+                crypto_LUKS|BitLocker)
+                    lsblk -nrpo TYPE -- "$dev" | grep -qx crypt || return 1 ;;
+                *)
+                    [[ -n $(rm_mountpoint "$dev") ]] || return 1
+                    any=1 ;;
+            esac
+        done < <(rm_volumes "$disk")
+    done < <(rm_disks)
+    ((any))
+}
+
 find_sources() {
     local f disk dev fs mp
     if ((${#FOLDERS[@]})); then
@@ -104,7 +127,9 @@ find_sources() {
         done
         return 0
     fi
-    if ((MOUNT)); then
+    if ((MOUNT)) && all_mounted; then
+        log "The drives are already mounted; going straight to copying."
+    elif ((MOUNT)); then
         # Mount errors are reported there; carry on with whatever mounted.
         "$HERE/usb-mount.sh" || log "Some drives could not be mounted; copying from the others."
     fi

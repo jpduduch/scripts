@@ -226,6 +226,11 @@ mount_volume() {
     if out=$(udisksctl mount "${UDISKS_OPTS[@]}" -b "$dev" 2>&1); then
         mp=$(rm_mountpoint "$dev")
         log "  $dev mounted at ${mp:-?}"
+    elif [[ $out == *AlreadyMounted* || $out == *"already mounted"* ]] ||
+         { udevadm settle --timeout=5 2>/dev/null || true; mp=$(rm_mountpoint "$dev"); [[ -n $mp ]]; }; then
+        # Mounted meanwhile, by GNOME's automount (a disc that just spun up).
+        mp=$(rm_mountpoint "$dev")
+        log "  $dev is already mounted${mp:+ at $mp}"
     else
         log "  Could not mount $dev: ${out##*: }"
         FAILED=1

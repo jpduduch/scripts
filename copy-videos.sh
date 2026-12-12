@@ -27,6 +27,14 @@
 #      power loss is noted in DEST/.copy-videos-partial, deleted on the next
 #      run and copied again.
 #      --off powers the drives off afterwards, when every copy worked.
+#   6. Videos split into zip volumes by bd-split.sh (NAME.zip.001, .002,
+#      ..., one per disc) are collected in DEST/temp, disc by disc, and once
+#      every volume is there the video is extracted into DEST and the
+#      volumes are deleted; until then it says which volume is still
+#      missing. Only video sets are collected: a .001 whose zip holds a
+#      video, and the later volumes of a set already started (in DEST/temp
+#      or in this run), so insert the discs in order. DEST/temp is where
+#      usb-autorun collects too, so the two can share a set.
 #
 # Usage: copy-videos.sh [options] [FOLDER...]     (see --help)
 
@@ -51,6 +59,8 @@ PLAN_SRC=()
 PLAN_DST=()
 PLAN_SIZE=()
 SKIPPED=0
+TEMP_DIR=""     # DEST/temp: zip volumes collect here (as with usb-autorun)
+PARTS=0         # zip volumes in the plan
 PARTIAL=""      # the file being copied, deleted if the copy fails
 MARKER=""       # notes PARTIAL on disk, for a run that dies outright
 LEFTOVER=""     # dry run: the half-copied file a real run would delete
@@ -68,6 +78,11 @@ Copies every video on the removable drives (USB disks, flash drives, memory
 cards, optical discs) straight into ~/Videos, without subfolders. Nothing
 is overwritten: a different video with a name already taken gets " (2)",
 and what was copied before is skipped.
+
+A video split across discs by bd-split.sh (NAME.zip.001, .002, ...) is
+collected in ~/Videos/temp one disc at a time, then joined back into
+~/Videos once the last volume has arrived (needs 7z). Insert the discs in
+order: a later volume is only taken once its set has started.
 
   FOLDER        search these folders instead of the removable drives
   -d, --dest DIR   where to copy to (default: ~/Videos)
@@ -178,9 +193,189 @@ free_name() {
     printf '%s' "$cand"
 }
 
+# ------------------------------------------------------------ zip volumes
+
+# Prints the set (name.zip, lower case) a 7-Zip split volume NAME.zip.NNN
+# belongs to; fails for any other name. Lower case because a disc may
+# record names in upper case.
+part_set() {
+    local lower=${1,,}
+    [[ $lower =~ ^(.+\.zip)\.[0-9]{3,}$ ]] || return 1
+    printf '%s\n' "${BASH_REMATCH[1]}"
+}
+
+part_number() { [[ ${1,,} =~ \.zip\.([0-9]{3,})$ ]] && echo $((10#${BASH_REMATCH[1]})); }
+
+is_video_name() {
+    local e lower=${1,,}
+    for e in "${VIDEO_EXT[@]}"; do [[ $lower == *."$e" ]] && return 0; done
+    return 1
+}
+
+# True when the zip that starts in FILE (a .001 volume) holds a video
+# first: its local header (PK 03 04) gives the name at byte 30.
+zip_holds_video() {
+    local len
+    [[ $(od -An -tx1 -N4 -- "$1" | tr -d ' \n') == 504b0304 ]] || return 1
+    len=$(od -An --endian=little -tu2 -j26 -N2 -- "$1" | tr -d ' ')
+    is_video_name "$(dd if="$1" bs=1 skip=30 count="$len" status=none)"
+}
+
+# True when DEST/temp already holds a volume of SET.
+collecting() {
+    local f
+    [[ -d $TEMP_DIR ]] || return 1
+    for f in "$TEMP_DIR"/*; do
+        [[ -f $f && $(part_set "${f##*/}") == "$1" ]] && return 0
+    done
+    return 1
+}
+
+# Writes the last BYTES of the concatenated FILES.
+tail_of_parts() {
+    local bytes=$1 total=0 i
+    shift
+    local -a needed=()
+    for ((i = $#; i >= 1 && total < bytes; i--)); do
+        needed=("${!i}" "${needed[@]}")
+        total=$((total + $(stat -c %s -- "${!i}")))
+    done
+    {
+        tail -c "$bytes" -- "${needed[0]}"
+        ((${#needed[@]} == 1)) || cat -- "${needed[@]:1}"
+    } | tail -c "$bytes"
+}
+
+# True when the concatenated FILES end with a zip's end-of-central-directory
+# record (PK 05 06, 22 bytes plus a comment that ends the file): the last
+# volume of the set is there.
+zip_ends() {
+    local tail size off
+    tail=$(mktemp)
+    tail_of_parts 65557 "$@" >"$tail"
+    size=$(stat -c %s -- "$tail")
+    for off in $(grep -obaP 'PK\x05\x06' "$tail" | cut -d: -f1 | sort -rn); do
+        ((off + 22 <= size)) || continue
+        if ((off + 22 + $(od -An --endian=little -tu2 -j $((off + 20)) -N2 -- "$tail" | tr -d ' ') == size)); then
+            rm -f -- "$tail"
+            return 0
+        fi
+    done
+    rm -f -- "$tail"
+    return 1
+}
+
+# Joins back every set in DEST/temp whose volumes have all arrived:
+# extracts it into DEST (nothing overwritten) and deletes its volumes.
+# Reports the ones still waiting for a disc. Fails if an extraction did.
+finish_sets() {
+    local f set n stage entry name dst size need avail bad=0
+    local -A seen=()
+    local -a vols=()
+    [[ -d $TEMP_DIR ]] || return 0
+    for f in "$TEMP_DIR"/*; do
+        [[ -f $f ]] || continue
+        set=$(part_set "${f##*/}") || continue
+        [[ -z ${seen[$set]-} ]] || continue
+        seen[$set]=1
+        # The volumes in order, 1 to N with no gap.
+        local -A byn=()
+        for entry in "$TEMP_DIR"/*; do
+            [[ -f $entry && $(part_set "${entry##*/}") == "$set" ]] || continue
+            byn[$(part_number "${entry##*/}")]=$entry
+        done
+        vols=()
+        for ((n = 1; n <= ${#byn[@]}; n++)); do
+            [[ -n ${byn[$n]-} ]] || break
+            vols+=("${byn[$n]}")
+        done
+        unset byn
+        if ((${#vols[@]} == 0)); then
+            name=${f##*/}
+            log "${name%.*.*} is waiting for its first disc (${name%.*}.001)."
+            continue
+        fi
+        # Shown as the discs spell it: Movie, not movie.
+        name=${vols[0]##*/}
+        set=${name%.*}
+        if ! zip_ends "${vols[@]}"; then
+            log "${set%.*}: ${#vols[@]} volume(s) in $TEMP_DIR; insert the disc with $(printf '%s.%03d' "$set" $(( ${#vols[@]} + 1 )))."
+            continue
+        fi
+        command -v 7z >/dev/null ||
+            { log "${set%.zip}: every volume is here, but 7z is missing (sudo dnf install 7zip)."; bad=1; continue; }
+        need=0
+        for entry in "${vols[@]}"; do need=$((need + $(stat -c %s -- "$entry"))); done
+        avail=$(free_space)
+        if ((need >= avail)); then
+            log "${set%.zip}: not enough space to join it ($(human "$need") needed, $(human "$avail") free); the volumes are kept."
+            bad=1
+            continue
+        fi
+        log "Joining ${set%.zip} from ${#vols[@]} volumes..."
+        stage=$(mktemp -d "$DEST/.copy-videos-join.XXXXXX")
+        if ! 7z x -y -bso0 -bsp0 -o"$stage" -- "${vols[0]}" >&2; then
+            rm -rf -- "$stage"
+            log "${set%.zip}: the volumes do not extract (a bad copy?); they are kept in $TEMP_DIR."
+            bad=1
+            continue
+        fi
+        while IFS= read -r -d '' entry; do
+            name=${entry##*/}
+            if [[ -f $entry && ! -L $entry ]]; then
+                size=$(stat -c %s -- "$entry")
+                if ! dst=$(free_name "$DEST/$name" "$size"); then
+                    log "Already in $DEST: $name"
+                    continue
+                fi
+                mv -n -- "$entry" "$dst" && chmod 644 -- "$dst" && log "Joined into $dst"
+            elif [[ -d $entry && ! -L $entry && ! -e $DEST/$name ]]; then
+                mv -n -- "$entry" "$DEST/" && log "Joined into $DEST/$name/"
+            else
+                log "Left out of ${set%.zip}: $name (a name already in $DEST, or not a file)."
+            fi
+        done < <(find "$stage" -mindepth 1 -maxdepth 1 -print0)
+        rm -rf -- "$stage"
+        rm -f -- "${vols[@]}"
+    done
+    rmdir -- "$TEMP_DIR" 2>/dev/null || true
+    ((bad == 0))
+}
+
+# Adds a zip volume FILE to the plan, to be collected in DEST/temp, when it
+# belongs to a video set (see the header). Prints nothing; counts PARTS.
+plan_part() {
+    local file=$1 size=$2 name=${1##*/} set n dst j
+    set=$(part_set "$name")
+    n=$(part_number "$name")
+    if ((n == 1)); then
+        zip_holds_video "$file" || return 0
+        STARTED[$set]=1
+    elif [[ -z ${STARTED[$set]-} ]] && ! collecting "$set"; then
+        log "Skipped $file: no earlier volume of it is in $TEMP_DIR. Insert the disc with ${name%.*}.001 first (or ignore this if it was joined already)."
+        return 0
+    fi
+    dst=$TEMP_DIR/$name
+    if [[ -f $dst && $dst != "$LEFTOVER" ]]; then
+        if [[ $(stat -c %s -- "$dst") == "$size" ]]; then
+            SKIPPED=$((SKIPPED + 1))
+        else
+            log "Skipped $file: a different $name is already in $TEMP_DIR."
+        fi
+        return 0
+    fi
+    for j in "${!PLAN_DST[@]}"; do
+        [[ ${PLAN_DST[j]} != "$dst" ]] || return 0
+    done
+    PLAN_SRC+=("$file"); PLAN_DST+=("$dst"); PLAN_SIZE+=("$size")
+    PARTS=$((PARTS + 1))
+}
+
 plan() {
     local i dir file dst size args=() e
+    local -A STARTED=()
     for e in "${VIDEO_EXT[@]}"; do args+=(-o -iname "*.$e"); done
+    args+=(-o -iregex '.*\.zip\.[0-9][0-9][0-9]+')
     args=("${args[@]:1}")
 
     for i in "${!SRC_DIRS[@]}"; do
@@ -189,6 +384,10 @@ plan() {
         while IFS= read -r -d '' file; do
             [[ ${file,,} == *.ts ]] && ! is_mpeg_ts "$file" && continue
             size=$(stat -c %s -- "$file")
+            if part_set "${file##*/}" >/dev/null; then
+                plan_part "$file" "$size"
+                continue
+            fi
             if ! dst=$(free_name "$DEST/${file##*/}" "$size"); then
                 SKIPPED=$((SKIPPED + 1))
                 continue
@@ -253,6 +452,7 @@ main() {
         command -v "$bin" >/dev/null || die "Missing: $bin"
     done
     MARKER=$DEST/.copy-videos-partial
+    TEMP_DIR=$DEST/temp
     find_sources
     remove_leftover
     plan
@@ -265,12 +465,14 @@ main() {
         log "No new videos to copy into $DEST$already."
     else
         log "$n video(s), $(human "$total"), to copy into $DEST$already."
+        ((PARTS == 0)) || log "$PARTS of them are zip volumes of split videos, collected in $TEMP_DIR."
     fi
 
     if ((DRY_RUN)); then
         for i in "${!PLAN_SRC[@]}"; do
             printf '%10s  %s\n            -> %s\n' "$(human "${PLAN_SIZE[i]}")" "${PLAN_SRC[i]}" "${PLAN_DST[i]}"
         done
+        ((PARTS == 0)) || log "Split videos whose last volume arrives are joined into $DEST after copying."
         return 0
     fi
 
@@ -303,6 +505,8 @@ main() {
             "$HERE/usb-mount.sh" --off || true
         fi
     fi
+    # After the copies (and the drives): joining a set only reads DEST.
+    finish_sets || failed=$((failed + 1))
     ((failed == 0))
 }
 

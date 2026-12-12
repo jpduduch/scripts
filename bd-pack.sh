@@ -18,15 +18,20 @@
 #      after the other, keeping e.g. a series' episodes together; numbers in
 #      names sort naturally (Episode 2 before Episode 10). An item too big
 #      for one disc stays where it is (bd-split.sh splits a file).
+#      --recursive: the items are the files themselves, at any depth, each
+#      placed on its own; a file keeps its path inside the disc folder
+#      (Show/S1/E1.mkv goes to 1/Show/S1/E1.mkv), and the folders this
+#      leaves empty are removed.
 #   3. The plan is shown before anything moves, and nothing moves without a
 #      yes. Items are moved with mv (a rename on the same disk) and never
 #      overwrite anything.
 #   4. Undo runs only when chosen: when the folder has numbered disc
 #      folders, the script asks first whether to pack or to undo. Undo moves
-#      what is in each numbered folder (files, and folders whole) back into
-#      the folder and removes the numbered folders, then stops. One level
-#      only: nothing inside a moved folder is touched. An item whose name is
-#      already taken in the folder stays, and so does its numbered folder.
+#      what is in each numbered folder back into the folder and removes the
+#      numbered folders, then stops. A folder whose name already exists
+#      there is merged into it (needed after --recursive, where Show/ may be
+#      on several discs); a file whose name is already taken stays, and so
+#      do the folders holding it.
 #
 # Usage: bd-pack.sh [options] [FOLDER]     (see --help)
 
@@ -36,6 +41,7 @@ export LC_ALL=C.UTF-8
 DIR=""
 KEEP_ORDER=""   # 1 sequential, 0 best fit, empty: ask
 DRY_RUN=0
+RECURSIVE=0
 
 # Capacities in bytes: the 2048-byte sectors a blank BD-R holds.
 CAP_SL=$((12219392 * 2048))   # 25 GB, single layer
@@ -82,11 +88,16 @@ counts as one item and moves whole. Asks the disc size (25, 50 or 100 GB),
 the order (best fit or sequential) and the first folder's number, shows the
 plan, and moves the items once you confirm.
 
+With --recursive, every file at any depth is an item of its own and keeps its
+path inside the disc folder: Show/S1/E1.mkv goes to 1/Show/S1/E1.mkv, so one
+show can span several discs with the same folder layout on each. Folders
+left empty by the move are removed.
+
 Folders named only with digits are disc folders from an earlier run and are
 not packed. If there are any, it first asks whether to pack or to undo: move
-their contents back into FOLDER and remove them (one level only, nothing is
-overwritten). Undo never happens unless you choose it, and it does not pack
-afterwards.
+their contents back into FOLDER and remove them (folders that already exist
+are merged, nothing is overwritten). Undo never happens unless you choose
+it, and it does not pack afterwards.
 
 Options:
   --keep-order, --sequential
@@ -94,6 +105,9 @@ Options:
                 sort naturally: 2 before 10); skips the order question
   --best-fit    each disc gets the items that fill it the most; skips the
                 order question
+  -r, --recursive
+                pack the files in subfolders one by one, keeping their
+                folder structure inside each disc folder
   -n, --dry-run show what would be done, move nothing
   -h, --help    this text
 HELP
@@ -101,28 +115,43 @@ HELP
 
 # ------------------------------------------------------------------- undo
 
-# Moves what is in each numbered folder of DIR (files, and folders whole)
-# into DIR, then removes the numbered folders left empty. One level only.
+# merge SRC DEST: moves what is in folder SRC into folder DEST. An entry
+# whose name is free moves whole; a folder whose name is a folder in DEST
+# too is merged into it, then removed if left empty; anything else stays.
+merge() {
+    local src=$1 dest=$2 f name
+    for f in "$src"/* "$src"/.[!.]* "$src"/..?*; do
+        [[ -e $f || -L $f ]] || continue
+        name=${f##*/}
+        if [[ -d $f && ! -L $f && -d $dest/$name && ! -L $dest/$name ]]; then
+            merge "$f" "$dest/$name"
+            (( DRY_RUN )) || rmdir -- "$f" 2>/dev/null || true
+        elif [[ -e $dest/$name || -L $dest/$name ]]; then
+            log "Kept: ${f#"$DIR"/}; ${dest#"$DIR"}/$name already exists."
+            KEPT=$((KEPT + 1))
+        elif (( DRY_RUN )); then
+            echo "would move ${f#"$DIR"/} -> .${dest#"$DIR"}/"
+            MOVED=$((MOVED + 1))
+        else
+            mv -n -- "$f" "$dest/" && MOVED=$((MOVED + 1))
+        fi
+    done
+}
+
+# Moves what is in each numbered folder of DIR back into DIR, merging
+# folders, then removes the numbered folders left empty.
 unpack() {
-    local sub f name moved=0 kept=0
+    local sub moved kept
+    MOVED=0
+    KEPT=0
     for sub in "${DISC_DIRS[@]}"; do
-        for f in "$sub"/* "$sub"/.[!.]* "$sub"/..?*; do
-            [[ -e $f || -L $f ]] || continue
-            name=${f##*/}
-            if [[ -e $DIR/$name || -L $DIR/$name ]]; then
-                log "Kept: ${sub##*/}/$name; a $name is already in the folder."
-                kept=$((kept + 1))
-            elif (( DRY_RUN )); then
-                echo "would move ${sub##*/}/$name -> ./"
-                moved=$((moved + 1))
-            else
-                mv -n -- "$f" "$DIR/" && moved=$((moved + 1))
-            fi
-        done
+        merge "$sub" "$DIR"
         if (( ! DRY_RUN )); then
             rmdir -- "$sub" 2>/dev/null || log "Kept the folder ${sub##*/} (not empty)."
         fi
     done
+    moved=$MOVED
+    kept=$KEPT
     log "$( ((DRY_RUN)) && echo "Would move" || echo "Moved") $moved item(s) back into $DIR.$( ((kept)) && echo " $kept item(s) left where they were.")"
 }
 
@@ -256,7 +285,7 @@ plan() {
 
 label() {
     local f=${FILES[$1]}
-    if [[ -d $f ]]; then printf '%s/' "${f##*/}"; else printf '%s' "${f##*/}"; fi
+    if [[ -d $f ]]; then printf '%s/' "${f#"$DIR"/}"; else printf '%s' "${f#"$DIR"/}"; fi
 }
 
 show_plan() {
@@ -282,14 +311,23 @@ show_plan() {
 }
 
 pack() {
-    local f b i dest
+    local f b i dest src dirs
     local -a entries=()
     FILES=()
     SIZES=()
     NEED=()
     # Natural order (Episode 2 before Episode 10), for sequential packing
     # and for the plan's listing.
-    mapfile -d '' -t entries < <(printf '%s\0' "$DIR"/* | sort -zV)
+    # --recursive: the files under each subfolder instead of the subfolder
+    # (hidden ones and the top-level disc folders left out).
+    mapfile -d '' -t entries < <(
+        for f in "$DIR"/*; do
+            if (( RECURSIVE )) && [[ -d $f && ! -L $f && ! ${f##*/} =~ ^[0-9]+$ ]]; then
+                find "$f" -name '.*' -prune -o -type f -print0
+            else
+                printf '%s\0' "$f"
+            fi
+        done | sort -zV)
     for f in "${entries[@]}"; do
         [[ ! -L $f ]] || continue
         if [[ -f $f ]]; then
@@ -305,6 +343,16 @@ pack() {
     (( ${#FILES[@]} )) || { log "Nothing to pack in $DIR."; return 0; }
 
     choose_capacity
+    if (( RECURSIVE )); then
+        # Any disc may hold a copy of any folder: keep a directory record
+        # free for each one.
+        dirs=$(for f in "$DIR"/*/; do
+            f=${f%/}
+            [[ -d $f && ! -L $f && ! ${f##*/} =~ ^[0-9]+$ ]] || continue
+            find "$f" -name '.*' -prune -o -type d -print
+        done | wc -l)
+        USABLE=$(( USABLE - dirs * PER_FILE ))
+    fi
     choose_order
     choose_start
     plan
@@ -329,7 +377,13 @@ pack() {
     done
     for i in "${!FILES[@]}"; do
         [[ -n ${BIN_OF[i]-} ]] || continue
-        mv -n -- "${FILES[i]}" "$DIR/$((START + BIN_OF[i]))/"
+        src=${FILES[i]}
+        dest="$DIR/$((START + BIN_OF[i]))/${src#"$DIR"/}"
+        mkdir -p -- "${dest%/*}"
+        mv -n -- "$src" "$dest"
+        # Remove the folders this left empty, up to DIR.
+        src=${src%/*}
+        while [[ $src != "$DIR" ]] && rmdir -- "$src" 2>/dev/null; do src=${src%/*}; done
     done
     log "Done: ${#BIN_USED[@]} folder(s) in $DIR. Burn each with: bd-burn.sh \"$DIR/N\""
 }
@@ -342,6 +396,7 @@ main() {
             -h|--help) usage; exit 0 ;;
             --keep-order|--sequential) KEEP_ORDER=1; shift ;;
             --best-fit) KEEP_ORDER=0; shift ;;
+            -r|--recursive) RECURSIVE=1; shift ;;
             -n|--dry-run) DRY_RUN=1; shift ;;
             -*) die "Unknown option: $1 (see --help)." ;;
             *) [[ -z $DIR ]] || die "Give one folder only."; DIR=$1; shift ;;

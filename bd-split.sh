@@ -9,6 +9,8 @@
 #   1. The volume size is the free space of the disc in the drive (via
 #      bd-burn.sh), less what the filesystem needs. Every disc of the set is
 #      taken to be the same as that one, and blank.
+#      --first-size makes the first volume smaller, to fill what is left on
+#      a disc that already holds other files (bd-pack.sh --split-files).
 #   2. A file that fits on one disc as it is is left alone (exit 3).
 #   3. The volumes are written and tested in a staging folder, which then
 #      becomes NAME.discs beside the file (or in --output-dir) in one rename:
@@ -30,6 +32,7 @@ BD_BURN="$SCRIPT_DIR/bd-burn.sh"
 
 DEVICE=""
 VOLUME_SIZE=""
+FIRST_SIZE=""
 NAME=""
 OUT_DIR=""
 MODE=split
@@ -63,6 +66,10 @@ Options:
   --device DEV      optical drive (default: /dev/sr0, else the first /dev/sr*);
                     stdio:/path/file.iso reads an image file instead (testing)
   --size BYTES      volume size, instead of reading the disc (e.g. testing)
+  --first-size BYTES
+                    size of the first volume only (the rest are --size or the
+                    disc's), to fill the space left on a disc already in use;
+                    the file is split even if it would fit on one whole disc
   --name NAME       the file's name inside the zip, which also names the set
                     (default: FILE's name, with a ".bd" before the extension
                     dropped, so movie.bd.mkv becomes movie.mkv in movie.zip)
@@ -103,10 +110,17 @@ payload() {
     fi
 }
 
-# How many discs a file of BYTES takes.
+# How many discs a file of BYTES takes: with --first-size, the first one
+# holds that much and the others a whole volume each.
 discs_needed() {
     local bytes=$1
-    if (( bytes <= VOLUME )); then
+    if [[ -n $FIRST_SIZE ]]; then
+        if (( bytes <= FIRST_SIZE )); then
+            echo 1
+        else
+            echo $(( 1 + (bytes + ZIP_OVERHEAD - FIRST_SIZE + VOLUME - 1) / VOLUME ))
+        fi
+    elif (( bytes <= VOLUME )); then
         echo 1
     else
         echo $(( (bytes + ZIP_OVERHEAD + VOLUME - 1) / VOLUME ))
@@ -117,12 +131,15 @@ discs_needed() {
 
 split_file() {
     local size=$1 stem=${NAME%.*} discs avail set_dir vol
-    local -a volumes=()
+    local -a volumes=() vsize=()
     discs=$(discs_needed "$size")
     if (( discs == 1 )); then
-        log "${FILE##*/} ($(human "$size")) fits on one disc as it is. Nothing to do."
+        log "${FILE##*/} ($(human "$size")) fits on $( [[ -n $FIRST_SIZE ]] && echo "the first disc's $(human "$FIRST_SIZE")" || echo "one disc") as it is. Nothing to do."
         exit "$ALREADY_FITS"
     fi
+    # 7-Zip: the last -v size goes on for the volumes after the listed ones.
+    [[ -z $FIRST_SIZE ]] || vsize+=(-v"${FIRST_SIZE}b")
+    vsize+=(-v"${VOLUME}b")
     set_dir="$OUT_DIR/$stem.discs"
     [[ ! -e $set_dir ]] ||
         die "$set_dir already exists; burn what is in it, or remove it to split again."
@@ -130,7 +147,7 @@ split_file() {
     (( avail > size + ZIP_OVERHEAD )) ||
         die "$OUT_DIR has $(human "$avail") free; the volumes need $(human "$size")."
 
-    log "${FILE##*/} is $(human "$size"): $discs discs of $(human "$VOLUME") each, as $stem.zip.001-$(printf '%03d' "$discs")."
+    log "${FILE##*/} is $(human "$size"): $discs discs of $(human "$VOLUME") each$( [[ -z $FIRST_SIZE ]] || echo ", the first $(human "$FIRST_SIZE")"), as $stem.zip.001-$(printf '%03d' "$discs")."
     # Staged on the same disk, so the finished folder arrives in one rename.
     # The link gives the file its name inside the zip; 7-Zip stores what it
     # points to.
@@ -139,7 +156,7 @@ split_file() {
     mkdir -- "$STAGE/in" "$STAGE/set"
     ln -s -- "$FILE" "$STAGE/in/$NAME"
     log "Writing the volumes..."
-    (cd -- "$STAGE/in" && 7z a -tzip -mx0 -v"${VOLUME}b" -bso0 -bsp2 -- "$STAGE/set/$stem.zip" "$NAME") >&2 ||
+    (cd -- "$STAGE/in" && 7z a -tzip -mx0 "${vsize[@]}" -bso0 -bsp2 -- "$STAGE/set/$stem.zip" "$NAME") >&2 ||
         die "7-Zip failed to write the volumes."
     log "Testing them..."
     7z t -bso0 -bsp2 -- "$STAGE/set/$stem.zip.001" >&2 || die "The volumes do not test as a sound zip."
@@ -166,10 +183,11 @@ parse_args() {
     while [[ $# -gt 0 ]]; do
         case $1 in
             -h|--help) usage; exit 0 ;;
-            --device|--size|--name|--output-dir|--payload)
+            --device|--size|--first-size|--name|--output-dir|--payload)
                 [[ $# -ge 2 && -n $2 ]] || die "Missing value for $1."
                 case $1 in
                     --device) DEVICE=$2 ;; --size) VOLUME_SIZE=$2 ;;
+                    --first-size) FIRST_SIZE=$2 ;;
                     --name) NAME=$2 ;; --output-dir) OUT_DIR=$2 ;;
                     --payload) MODE=payload; PAYLOAD_DISCS=$2 ;;
                 esac
@@ -182,6 +200,9 @@ parse_args() {
     [[ -z $VOLUME_SIZE || $VOLUME_SIZE =~ ^[1-9][0-9]*$ ]] || die "--size wants a number of bytes."
     [[ -z $VOLUME_SIZE ]] || (( VOLUME_SIZE > 2 * ZIP_OVERHEAD )) ||
         die "--size is too small; it must exceed $((2 * ZIP_OVERHEAD)) bytes."
+    [[ -z $FIRST_SIZE || $FIRST_SIZE =~ ^[1-9][0-9]*$ ]] || die "--first-size wants a number of bytes."
+    [[ -z $FIRST_SIZE ]] || (( FIRST_SIZE > 2 * ZIP_OVERHEAD )) ||
+        die "--first-size is too small; it must exceed $((2 * ZIP_OVERHEAD)) bytes."
     if [[ $MODE == payload ]]; then
         [[ $PAYLOAD_DISCS =~ ^[1-9][0-9]*$ ]] || die "--payload wants a number of discs, e.g. 3."
         [[ -z $FILE ]] || die "--payload takes no FILE."

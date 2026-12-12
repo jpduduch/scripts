@@ -7,21 +7,22 @@
 #
 #   1. Asks the disc size: 25 GB (single layer), 50 GB (dual layer) or
 #      100 GB (BDXL triple layer), and the number the first folder is named.
-#   2. The items are what sits directly in the folder: each file, and each
-#      subfolder as a whole (its full size; it goes onto one disc intact,
-#      never split up). Hidden ones are left alone, and so are folders named
-#      only with digits: those are disc folders from an earlier run. Disc by
-#      disc, it picks the remaining items that together come closest to
-#      filling the disc (a subset-sum search), so each disc is as full as
-#      the items allow and the last one takes what is left. Sequential order
-#      (asked, or --keep-order) fills the folders in name order instead, one
-#      after the other, keeping e.g. a series' episodes together; numbers in
-#      names sort naturally (Episode 2 before Episode 10). An item too big
-#      for one disc stays where it is (bd-split.sh splits a file).
-#      --recursive: the items are the files themselves, at any depth, each
-#      placed on its own; a file keeps its path inside the disc folder
-#      (Show/S1/E1.mkv goes to 1/Show/S1/E1.mkv), and the folders this
-#      leaves empty are removed.
+#   2. The items are the files in the folder, at any depth: folders are
+#      split across discs, file by file, and each file keeps its path inside
+#      the disc folder (Show/S1/E1.mkv goes to 1/Show/S1/E1.mkv), so a folder
+#      spanning two discs has the same layout on both. Folders the move
+#      leaves empty are removed. Hidden files and folders are left alone,
+#      and so are top-level folders named only with digits: those are disc
+#      folders from an earlier run. Disc by disc, best fit picks the
+#      remaining files that together come closest to filling the disc (a
+#      subset-sum search), so each disc is as full as the files allow and
+#      the last one takes what is left. Sequential order (asked, or
+#      --sequential) fills the discs in name order instead, one after the
+#      other: a folder goes on as far as it fits and the rest carries over
+#      to the next disc. Numbers in names sort naturally (Episode 2 before
+#      Episode 10). --whole-folders makes each top-level subfolder one item
+#      that moves intact. An item too big for one disc stays where it is
+#      (bd-split.sh splits a file).
 #   3. The plan is shown before anything moves, and nothing moves without a
 #      yes. Items are moved with mv (a rename on the same disk) and never
 #      overwrite anything.
@@ -29,8 +30,7 @@
 #      folders, the script asks first whether to pack or to undo. Undo moves
 #      what is in each numbered folder back into the folder and removes the
 #      numbered folders, then stops. A folder whose name already exists
-#      there is merged into it (needed after --recursive, where Show/ may be
-#      on several discs); a file whose name is already taken stays, and so
+#      there is merged into it (Show/ may be on several discs); a file whose name is already taken stays, and so
 #      do the folders holding it.
 #
 # Usage: bd-pack.sh [options] [FOLDER]     (see --help)
@@ -41,7 +41,7 @@ export LC_ALL=C.UTF-8
 DIR=""
 KEEP_ORDER=""   # 1 sequential, 0 best fit, empty: ask
 DRY_RUN=0
-RECURSIVE=0
+RECURSIVE=1     # 0: --whole-folders
 
 # Capacities in bytes: the 2048-byte sectors a blank BD-R holds.
 CAP_SL=$((12219392 * 2048))   # 25 GB, single layer
@@ -82,16 +82,16 @@ usage() {
     cat <<HELP
 Usage: ${0##*/} [options] [FOLDER]
 
-Sorts the files and subfolders directly in FOLDER (default: the current
-folder) into numbered folders, each fitting on one Blu-ray disc. A subfolder
-counts as one item and moves whole. Asks the disc size (25, 50 or 100 GB),
-the order (best fit or sequential) and the first folder's number, shows the
-plan, and moves the items once you confirm.
+Sorts the files in FOLDER (default: the current folder), at any depth, into
+numbered folders, each fitting on one Blu-ray disc. Asks the disc size (25,
+50 or 100 GB), the order (best fit or sequential) and the first folder's
+number, shows the plan, and moves the files once you confirm.
 
-With --recursive, every file at any depth is an item of its own and keeps its
-path inside the disc folder: Show/S1/E1.mkv goes to 1/Show/S1/E1.mkv, so one
-show can span several discs with the same folder layout on each. Folders
-left empty by the move are removed.
+Folders are split across discs when needed, and every file keeps its path
+inside the disc folder: Show/S1/E1.mkv goes to 1/Show/S1/E1.mkv, so a show
+spanning two discs has the same folder layout on both. In sequential order a
+folder goes on as far as it fits and the rest carries over to the next disc.
+Folders left empty by the move are removed.
 
 Folders named only with digits are disc folders from an earlier run and are
 not packed. If there are any, it first asks whether to pack or to undo: move
@@ -105,9 +105,11 @@ Options:
                 sort naturally: 2 before 10); skips the order question
   --best-fit    each disc gets the items that fill it the most; skips the
                 order question
+  --whole-folders
+                never split a folder: each subfolder is one item and goes
+                onto one disc intact (one too big for a disc stays put)
   -r, --recursive
-                pack the files in subfolders one by one, keeping their
-                folder structure inside each disc folder
+                split folders (the default; kept for older commands)
   -n, --dry-run show what would be done, move nothing
   -h, --help    this text
 HELP
@@ -318,8 +320,8 @@ pack() {
     NEED=()
     # Natural order (Episode 2 before Episode 10), for sequential packing
     # and for the plan's listing.
-    # --recursive: the files under each subfolder instead of the subfolder
-    # (hidden ones and the top-level disc folders left out).
+    # The files under each subfolder instead of the subfolder, unless
+    # --whole-folders (hidden ones and the top-level disc folders left out).
     mapfile -d '' -t entries < <(
         for f in "$DIR"/*; do
             if (( RECURSIVE )) && [[ -d $f && ! -L $f && ! ${f##*/} =~ ^[0-9]+$ ]]; then
@@ -397,6 +399,7 @@ main() {
             --keep-order|--sequential) KEEP_ORDER=1; shift ;;
             --best-fit) KEEP_ORDER=0; shift ;;
             -r|--recursive) RECURSIVE=1; shift ;;
+            --whole-folders) RECURSIVE=0; shift ;;
             -n|--dry-run) DRY_RUN=1; shift ;;
             -*) die "Unknown option: $1 (see --help)." ;;
             *) [[ -z $DIR ]] || die "Give one folder only."; DIR=$1; shift ;;

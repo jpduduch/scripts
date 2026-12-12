@@ -11,9 +11,9 @@
 #      split across discs, file by file, and each file keeps its path inside
 #      the disc folder (Show/S1/E1.mkv goes to 1/Show/S1/E1.mkv), so a folder
 #      spanning two discs has the same layout on both. Folders the move
-#      leaves empty are removed. Hidden files and folders are left alone,
-#      and so are top-level folders named only with digits: those are disc
-#      folders from an earlier run. Disc by disc, best fit picks the
+#      leaves empty are removed. Hidden files and folders are packed like
+#      any other; top-level folders named only with digits are left alone:
+#      those are disc folders from an earlier run. Disc by disc, best fit picks the
 #      remaining files that together come closest to filling the disc (a
 #      subset-sum search), so each disc is as full as the files allow and
 #      the last one takes what is left. Sequential order (asked, or
@@ -58,10 +58,12 @@ SPLIT=""        # 1 split files to fill the discs (sequential only), empty: ask
 
 SCRIPT_DIR=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
 BD_SPLIT="$SCRIPT_DIR/bd-split.sh"
-# Split files are kept here, inside FOLDER (hidden, so never packed), with
-# a list of their volumes for undo.
+# Split files are kept here, inside FOLDER (never packed), with a list of
+# their volumes for undo.
 ORIG_DIR_NAME=.split-originals
 VOLUMES_LIST=.volumes
+# bd-split.sh writes the volumes into a folder named like this in FOLDER.
+WORK_PREFIX=.bd-pack-split
 # A gap smaller than this is not worth splitting a file for.
 MIN_PART=$((1024 * 1024 * 1024))
 # What bd-split.sh reckons for the zip's own headers.
@@ -442,7 +444,7 @@ split_out() {
     rel=${src#"$DIR"/}
     reldir=${rel%/*}
     [[ $rel == */* ]] || reldir=.
-    work=$(mktemp -d "$DIR/.bd-pack-split.XXXXXX")
+    work=$(mktemp -d "$DIR/$WORK_PREFIX.XXXXXX")
     log "Splitting $rel ..."
     mapfile -t vols < <("$BD_SPLIT" --size "$(split_volume)" --first-size "${SPLIT_FIRST[i]}" \
         --name "${src##*/}" --output-dir "$work" "$src" || echo FAILED)
@@ -463,6 +465,17 @@ split_out() {
     mv -n -- "$src" "$orig/$reldir/"
 }
 
+# The top-level entries of DIR, hidden ones included, NUL-separated; the
+# script's own working folders are left out.
+top_entries() {
+    local f
+    for f in "$DIR"/* "$DIR"/.[!.]* "$DIR"/..?*; do
+        [[ -e $f || -L $f ]] || continue
+        case ${f##*/} in "$ORIG_DIR_NAME"|"$WORK_PREFIX".*) continue ;; esac
+        printf '%s\0' "$f"
+    done
+}
+
 pack() {
     local f b i dest src dirs
     local -a entries=()
@@ -472,11 +485,12 @@ pack() {
     # Natural order (Episode 2 before Episode 10), for sequential packing
     # and for the plan's listing.
     # The files under each subfolder instead of the subfolder, unless
-    # --whole-folders (hidden ones and the top-level disc folders left out).
+    # --whole-folders (hidden ones included, the top-level disc folders
+    # left out).
     mapfile -d '' -t entries < <(
-        for f in "$DIR"/*; do
+        top_entries | while IFS= read -r -d '' f; do
             if (( RECURSIVE )) && [[ -d $f && ! -L $f && ! ${f##*/} =~ ^[0-9]+$ ]]; then
-                find "$f" -name '.*' -prune -o -type f -print0
+                find "$f" -type f -print0
             else
                 printf '%s\0' "$f"
             fi
@@ -499,10 +513,9 @@ pack() {
     if (( RECURSIVE )); then
         # Any disc may hold a copy of any folder: keep a directory record
         # free for each one.
-        dirs=$(for f in "$DIR"/*/; do
-            f=${f%/}
+        dirs=$(top_entries | while IFS= read -r -d '' f; do
             [[ -d $f && ! -L $f && ! ${f##*/} =~ ^[0-9]+$ ]] || continue
-            find "$f" -name '.*' -prune -o -type d -print
+            find "$f" -type d -print
         done | wc -l)
         USABLE=$(( USABLE - dirs * PER_FILE ))
     fi

@@ -13,10 +13,11 @@
 #      only with digits: those are disc folders from an earlier run. Disc by
 #      disc, it picks the remaining items that together come closest to
 #      filling the disc (a subset-sum search), so each disc is as full as
-#      the items allow and the last one takes what is left. --keep-order
-#      fills the folders in name order instead, one after the other, keeping
-#      e.g. a series' episodes together. An item too big for one disc stays
-#      where it is (bd-split.sh splits a file).
+#      the items allow and the last one takes what is left. Sequential order
+#      (asked, or --keep-order) fills the folders in name order instead, one
+#      after the other, keeping e.g. a series' episodes together; numbers in
+#      names sort naturally (Episode 2 before Episode 10). An item too big
+#      for one disc stays where it is (bd-split.sh splits a file).
 #   3. The plan is shown before anything moves, and nothing moves without a
 #      yes. Items are moved with mv (a rename on the same disk) and never
 #      overwrite anything.
@@ -33,7 +34,7 @@ set -euo pipefail
 export LC_ALL=C.UTF-8
 
 DIR=""
-KEEP_ORDER=0
+KEEP_ORDER=""   # 1 sequential, 0 best fit, empty: ask
 DRY_RUN=0
 
 # Capacities in bytes: the 2048-byte sectors a blank BD-R holds.
@@ -77,9 +78,9 @@ Usage: ${0##*/} [options] [FOLDER]
 
 Sorts the files and subfolders directly in FOLDER (default: the current
 folder) into numbered folders, each fitting on one Blu-ray disc. A subfolder
-counts as one item and moves whole. Asks the disc size (25, 50 or 100 GB) and
-the first folder's number, shows the plan, and moves the items once you
-confirm.
+counts as one item and moves whole. Asks the disc size (25, 50 or 100 GB),
+the order (best fit or sequential) and the first folder's number, shows the
+plan, and moves the items once you confirm.
 
 Folders named only with digits are disc folders from an earlier run and are
 not packed. If there are any, it first asks whether to pack or to undo: move
@@ -88,8 +89,11 @@ overwritten). Undo never happens unless you choose it, and it does not pack
 afterwards.
 
 Options:
-  --keep-order  fill the folders in file-name order, one after the other
-                (default: each disc gets the items that fill it the most)
+  --keep-order, --sequential
+                fill the folders in name order, one after the other (numbers
+                sort naturally: 2 before 10); skips the order question
+  --best-fit    each disc gets the items that fill it the most; skips the
+                order question
   -n, --dry-run show what would be done, move nothing
   -h, --help    this text
 HELP
@@ -138,6 +142,20 @@ choose_capacity() {
         esac
     done
     USABLE=$((CAP - FS_RESERVE))
+}
+
+choose_order() {
+    [[ -z $KEEP_ORDER ]] || return 0
+    echo "In what order?" >&2
+    echo "  1) Best fit   - each disc gets the items that fill it the most" >&2
+    echo "  2) Sequential - in name order, one disc after the other" >&2
+    while :; do
+        case $(ask "Choice [1-2, default 1]: ") in
+            ''|1) KEEP_ORDER=0; break ;;
+            2) KEEP_ORDER=1; break ;;
+            *) echo "Please type 1 or 2." >&2 ;;
+        esac
+    done
 }
 
 choose_start() {
@@ -265,10 +283,14 @@ show_plan() {
 
 pack() {
     local f b i dest
+    local -a entries=()
     FILES=()
     SIZES=()
     NEED=()
-    for f in "$DIR"/*; do
+    # Natural order (Episode 2 before Episode 10), for sequential packing
+    # and for the plan's listing.
+    mapfile -d '' -t entries < <(printf '%s\0' "$DIR"/* | sort -zV)
+    for f in "${entries[@]}"; do
         [[ ! -L $f ]] || continue
         if [[ -f $f ]]; then
             FILES+=("$f")
@@ -283,6 +305,7 @@ pack() {
     (( ${#FILES[@]} )) || { log "Nothing to pack in $DIR."; return 0; }
 
     choose_capacity
+    choose_order
     choose_start
     plan
     (( ${#BIN_USED[@]} )) || { show_plan; log "Nothing fits on one disc; nothing to do."; return 0; }
@@ -317,7 +340,8 @@ main() {
     while [[ $# -gt 0 ]]; do
         case $1 in
             -h|--help) usage; exit 0 ;;
-            --keep-order) KEEP_ORDER=1; shift ;;
+            --keep-order|--sequential) KEEP_ORDER=1; shift ;;
+            --best-fit) KEEP_ORDER=0; shift ;;
             -n|--dry-run) DRY_RUN=1; shift ;;
             -*) die "Unknown option: $1 (see --help)." ;;
             *) [[ -z $DIR ]] || die "Give one folder only."; DIR=$1; shift ;;

@@ -1,0 +1,281 @@
+# chunk-encode.sh - splits a video at scene cuts into blocks, encodes each
+# block on its own at a constant-quality setting, scores it against the
+# original, and joins the chosen block encodes back into one video.
+# Sourced, never executed. Used by mkv-shrink.sh.
+#
+# Deterministic: cuts come from the scdet filter (frame-to-frame difference
+# over a threshold) and the file's chapters; blocks are cut by frame number;
+# the same file and settings give the same blocks, scores and choices.
+#
+# Work goes to a folder beside the video, .NAME.chunks/, kept across runs so
+# an interrupted file resumes at the block it was on. It is reused only when
+# the settings and the video (size, mtime) are the same; otherwise rebuilt.
+#
+# The caller provides:
+#   log MSG                 logging
+#   quiet CMD...            runs a command, showing its stderr only on failure
+#   ce_quality_args Q       prints the encoder arguments for quality Q
+#   CE_ENC_CODEC, CE_ENC_OPTS (array)   the encoder and its fixed options
+#   THREADS, VHEIGHT        CPU threads for VMAF; video height (4K model above 1440)
+#   CE_MEASURE_EVERY        score one frame in this many
+#   CE_MAX_LOSS, CE_MAX_STRETCH_LOSS, CE_CAMBI_MAX, CE_CAMBI_MARGIN   the limits
+
+CE_SCDET_THRESHOLD=10
+# Seeking a hair before a frame's timestamp lands exactly on that frame.
+CE_EPS=0.010
+CE_STRETCH_SECONDS=2
+
+# ce_open SRC KEY: sets CE_SRC and CE_DIR; CE_RESUMED is yes when earlier work
+# for the same video and KEY (the settings) is there to reuse.
+ce_open() {
+    local dir base key
+    CE_SRC=$1
+    dir=$(dirname -- "$1"); base=$(basename -- "$1")
+    CE_DIR="$dir/.${base%.*}.chunks"
+    key="$2|$(stat -c '%s %Y' -- "$1")"
+    if [ -d "$CE_DIR" ] && [ "$(cat -- "$CE_DIR/key" 2>/dev/null)" = "$key" ]; then
+        CE_RESUMED=yes
+    else
+        rm -rf -- "$CE_DIR"
+        mkdir -p -- "$CE_DIR" || return 1
+        printf '%s\n' "$key" >"$CE_DIR/key"
+        CE_RESUMED=no
+    fi
+}
+
+ce_close() { [ -n "${CE_DIR:-}" ] && rm -rf -- "$CE_DIR"; CE_DIR=""; }
+
+# ce_scan: every frame's timestamp into frames (line N = frame N-1) and the
+# frames where a new shot starts into cuts. One decode of the whole video.
+ce_scan() {
+    [ -s "$CE_DIR/frames" ] && [ -f "$CE_DIR/cuts" ] && return 0
+    # metadata=add tags every frame, so print lists every frame, cut or not.
+    ffmpeg -nostdin -hide_banner -threads 0 -i "$CE_SRC" -map 0:v:0 \
+        -vf "scdet=threshold=$CE_SCDET_THRESHOLD,metadata=mode=add:key=ce:value=1,metadata=mode=print:file=-" \
+        -f null - 2>/dev/null |
+    awk -v F="$CE_DIR/frames.tmp" -v C="$CE_DIR/cuts.tmp" '
+        /^frame:/ { for (i = 1; i <= NF; i++) if ($i ~ /^pts_time:/) t = substr($i, 10)
+                    print t > F; n++; next }
+        /lavfi\.scd\.time=/ { if (n > 1) print n - 1 > C }
+        END { close(F); close(C) }' || return 1
+    [ -s "$CE_DIR/frames.tmp" ] || return 1
+    touch "$CE_DIR/cuts.tmp"
+    mv -- "$CE_DIR/cuts.tmp" "$CE_DIR/cuts" && mv -- "$CE_DIR/frames.tmp" "$CE_DIR/frames"
+}
+
+ce_frame_count() { wc -l <"$CE_DIR/frames"; }
+
+# ce_plan TARGET_SECONDS: blocks into plan, "first_frame frames" per line.
+# Chapter starts always cut. Otherwise each block ends at the shot cut nearest
+# TARGET seconds in, between half and one and a half times TARGET; with no cut
+# there, it ends at the far bound.
+ce_plan() {
+    [ -s "$CE_DIR/plan" ] && return 0
+    local chapters
+    # Start times only (the titles come along after a comma).
+    chapters=$(ffprobe -v error -show_chapters -show_entries chapter=start_time -of csv=p=0 -- "$CE_SRC" |
+        cut -d, -f1 | tr '\n' ' ')
+    awk -v target="$1" -v chapters="$chapters" -v eps="$CE_EPS" '
+        FNR == NR { t[n++] = $1 + 0; next }
+        { cut[$1 + 0] = 1 }
+        END {
+            # Chapter starts, as the first frame at or after them.
+            m = split(chapters, ch, " ")
+            # (one at the very start is no cut).
+            for (k = 1; k <= m; k++) {
+                if (ch[k] <= t[0] + eps) continue
+                for (i = 1; i < n; i++) if (t[i] >= ch[k] - eps) { forced[i] = 1; break }
+            }
+            s = 0
+            while (s < n) {
+                lo = t[s] + target / 2; mid = t[s] + target; hi = t[s] + target * 1.5
+                e = -1
+                for (i = s + 1; i < n && t[i] <= hi; i++) if (i in forced) { e = i; break }
+                if (e < 0) {
+                    if (t[n - 1] <= hi) e = n
+                    else {
+                        best = -1
+                        for (i = s + 1; i < n && t[i] <= hi; i++) {
+                            if (!(i in cut) || t[i] < lo) continue
+                            d = t[i] - mid; if (d < 0) d = -d
+                            if (best < 0 || d < bd) { best = i; bd = d }
+                        }
+                        if (best < 0) { for (i = s + 1; i < n && t[i] <= hi; i++); best = i }
+                        e = best
+                    }
+                }
+                print s, e - s
+                s = e
+            }
+        }' "$CE_DIR/frames" "$CE_DIR/cuts" >"$CE_DIR/plan.tmp" && mv -- "$CE_DIR/plan.tmp" "$CE_DIR/plan"
+}
+
+ce_blocks() { wc -l <"$CE_DIR/plan"; }
+
+# ce_block I: sets CE_START, CE_LEN (frames), CE_T0, CE_SECS and CE_IN, the
+# input arguments that read exactly block I of the original.
+ce_block() {
+    local line fps
+    line=$(sed -n "$(($1 + 1))p" "$CE_DIR/plan")
+    CE_START=${line% *} CE_LEN=${line#* }
+    CE_T0=$(sed -n "$((CE_START + 1))p" "$CE_DIR/frames")
+    fps=$(awk 'NR == 1 { a = $1 } { b = $1 } END { print (NR > 1 ? (NR - 1) / (b - a) : 24) }' "$CE_DIR/frames")
+    CE_SECS=$(awk -v l="$CE_LEN" -v f="$fps" 'BEGIN { printf "%.3f", l / f }')
+    CE_FPS=$fps
+    if [ "$CE_START" -eq 0 ]; then
+        CE_IN=(-i "$CE_SRC")
+    else
+        CE_IN=(-ss "$(awk -v t="$CE_T0" -v e="$CE_EPS" 'BEGIN { printf "%.3f", t - e }')" -i "$CE_SRC")
+    fi
+}
+
+# ce_score DIST JSON: VMAF and CAMBI of DIST (a file, or "" for the original
+# itself) against the current block, one frame in CE_MEASURE_EVERY. Both sides
+# are cut to the block's frames and renumbered by frame index, so frames pair up
+# whatever their timestamps.
+ce_score() {
+    local model="" json=$2
+    local -a d_in
+    [ "$VHEIGHT" -le 1440 ] || model="model='version=vmaf_4k_v0.6.1':"
+    if [ -n "$1" ]; then d_in=(-i "$1"); else d_in=("${CE_IN[@]}"); fi
+    quiet ffmpeg -nostdin -v error "${d_in[@]}" "${CE_IN[@]}" -lavfi \
+        "[0:v]trim=end_frame=$CE_LEN,setpts=N/FRAME_RATE/TB,format=yuv420p[d];[1:v]trim=end_frame=$CE_LEN,setpts=N/FRAME_RATE/TB,format=yuv420p[r];[d][r]libvmaf=${model}n_threads=$THREADS:n_subsample=$CE_MEASURE_EVERY:feature=name=cambi:log_fmt=json:log_path=$json.tmp" \
+        -f null - || return 1
+    # Every frame of the block must have been compared, no more, no fewer.
+    local got want
+    got=$(jq '.frames | length' "$json.tmp")
+    want=$(( (CE_LEN + CE_MEASURE_EVERY - 1) / CE_MEASURE_EVERY ))
+    if [ "$got" -ne "$want" ]; then
+        log "      scored $got frames, expected $want"
+        rm -f -- "$json.tmp"; return 1
+    fi
+    mv -- "$json.tmp" "$json"
+}
+
+# ce_self I: the original block scored against itself (the VMAF ceiling and
+# its own banding), kept for every try on the block.
+ce_self() {
+    [ -s "$CE_DIR/b$1.self.json" ] || ce_score "" "$CE_DIR/b$1.self.json"
+}
+
+# ce_try I Q: encodes block I at quality Q, scores it, and writes b<I>.q<Q>.res:
+# "pass|fail loss stretch cambi limit bytes". Reuses an earlier result.
+ce_try() {
+    local i=$1 q=$2 enc="$CE_DIR/b$1.q$2.mkc" res="$CE_DIR/b$1.q$2.res" js="$CE_DIR/b$1.q$2.json"
+    [ -s "$res" ] && [ -s "$enc" ] && return 0
+    # In-band headers on every keyframe: blocks encoded apart then join cleanly.
+    quiet ffmpeg -nostdin -v error -y "${CE_IN[@]}" -map 0:v:0 -frames:v "$CE_LEN" \
+        -c:v "$CE_ENC_CODEC" "${CE_ENC_OPTS[@]}" $(ce_quality_args "$q") \
+        -bsf:v dump_extra -f matroska "$enc.tmp" || { rm -f -- "$enc.tmp"; return 1; }
+    local frames
+    frames=$(ffprobe -v error -count_packets -select_streams v:0 -show_entries stream=nb_read_packets -of csv=p=0 "$enc.tmp")
+    if [ "$frames" != "$CE_LEN" ]; then
+        log "      the encode has $frames frames, the block $CE_LEN"
+        rm -f -- "$enc.tmp"; return 1
+    fi
+    mv -- "$enc.tmp" "$enc"
+    ce_score "$enc" "$js" || return 1
+    local self="$CE_DIR/b$i.self.json" w
+    w=$(awk -v f="$CE_FPS" -v s="$CE_STRETCH_SECONDS" -v m="$CE_MEASURE_EVERY" 'BEGIN { w = int(f * s / m + 0.5); print (w < 1 ? 1 : w) }')
+    # Points lost against the original scored against itself: on average, and
+    # over the worst stretch of CE_STRETCH_SECONDS.
+    local loss stretch cambi src_cambi limit bytes verdict
+    loss=$(jq -n --slurpfile s "$self" --slurpfile e "$js" '$s[0].pooled_metrics.vmaf.mean - $e[0].pooled_metrics.vmaf.mean')
+    stretch=$(jq -s '.[0].frames as $s | .[1].frames as $e
+        | range(0; [($s | length), ($e | length)] | min) | $s[.].metrics.vmaf - $e[.].metrics.vmaf' "$self" "$js" |
+        awk -v w="$w" '{ v[NR] = $1 }
+            END { if (NR < w) w = NR; s = 0; best = -1e9
+                  for (i = 1; i <= NR; i++) { s += v[i]; if (i > w) s -= v[i - w]
+                      if (i >= w && s / w > best) best = s / w }
+                  print (NR ? best : 0) }')
+    cambi=$(jq '.pooled_metrics.cambi.mean' "$js")
+    src_cambi=$(jq '.pooled_metrics.cambi.mean' "$self")
+    limit=$(awk -v m="$CE_CAMBI_MAX" -v s="$src_cambi" -v g="$CE_CAMBI_MARGIN" 'BEGIN { print (s + g > m ? s + g : m) }')
+    bytes=$(stat -c %s -- "$enc")
+    verdict=$(awk -v l="$loss" -v ml="$CE_MAX_LOSS" -v s="$stretch" -v ms="$CE_MAX_STRETCH_LOSS" \
+        -v c="$cambi" -v mc="$limit" 'BEGIN { print (l <= ml && s <= ms && c <= mc ? "pass" : "fail") }')
+    rm -f -- "$js"
+    printf '%s %s %s %s %s %s\n' "$verdict" "$loss" "$stretch" "$cambi" "$limit" "$bytes" >"$res"
+}
+
+# ce_result I Q FIELD: one field of a try's result (1 verdict ... 6 bytes).
+ce_result() { awk -v f="$3" '{ print $f }' "$CE_DIR/b$1.q$2.res"; }
+
+# ce_search I GUESS MIN MAX: the highest Q in MIN..MAX whose encode passes,
+# starting at GUESS and moving two steps at a time, then one. Sets CE_Q, or
+# leaves it empty when not even MIN passes. Logs one line per try.
+ce_search() {
+    local i=$1 q=$2 min=$3 max=$4 pass="" fail="" n
+    [ "$q" -ge "$min" ] || q=$min
+    [ "$q" -le "$max" ] || q=$max
+    _ce_try_log() {
+        ce_try "$i" "$1" || return 1
+        log "$(LC_ALL=C printf '      %s %2d: VMAF loss %4.2f, worst %ss %4.2f, banding %4.1f/%-4.1f %6.2f Mb/s  %s' \
+            "$CE_QNAME" "$1" "$(ce_result "$i" "$1" 2)" "$CE_STRETCH_SECONDS" "$(ce_result "$i" "$1" 3)" \
+            "$(ce_result "$i" "$1" 4)" "$(ce_result "$i" "$1" 5)" \
+            "$(awk -v b="$(ce_result "$i" "$1" 6)" -v s="$CE_SECS" 'BEGIN { print b * 8 / s / 1e6 }')" \
+            "$(ce_result "$i" "$1" 1)")"
+    }
+    _ce_try_log "$q" || return 1
+    if [ "$(ce_result "$i" "$q" 1)" = pass ]; then
+        pass=$q; n=$((q + 2))
+        while [ "$n" -le "$max" ]; do
+            _ce_try_log "$n" || return 1
+            if [ "$(ce_result "$i" "$n" 1)" = pass ]; then pass=$n; n=$((n + 2)); else fail=$n; break; fi
+        done
+    else
+        fail=$q; n=$((q - 2))
+        while [ "$n" -ge "$min" ]; do
+            _ce_try_log "$n" || return 1
+            if [ "$(ce_result "$i" "$n" 1)" = pass ]; then pass=$n; break; else fail=$n; n=$((n - 2)); fi
+        done
+        if [ -z "$pass" ] && [ "$n" -lt "$min" ] && [ "$fail" -gt "$min" ]; then
+            _ce_try_log "$min" || return 1
+            [ "$(ce_result "$i" "$min" 1)" = fail ] || pass=$min
+        fi
+    fi
+    if [ -n "$pass" ] && [ -n "$fail" ] && [ $((fail - pass)) -eq 2 ]; then
+        _ce_try_log "$((pass + 1))" || return 1
+        [ "$(ce_result "$i" "$((pass + 1))" 1)" = fail ] || pass=$((pass + 1))
+    fi
+    CE_Q=$pass
+    # Only the chosen encode is kept.
+    local f
+    for f in "$CE_DIR/b$i".q*.mkc; do
+        [ -e "$f" ] || continue
+        [ -n "$pass" ] && [ "$f" = "$CE_DIR/b$i.q$pass.mkc" ] && continue
+        rm -f -- "$f"
+    done
+    printf '%s\n' "${pass:-none}" >"$CE_DIR/b$i.done"
+}
+
+# ce_chosen I: the quality chosen for block I ("" if not decided, "none" if
+# nothing passed).
+ce_chosen() { cat -- "$CE_DIR/b$1.done" 2>/dev/null; }
+
+# ce_join OUT TAG: the chosen block encodes, in order, as the video of OUT,
+# with every other stream, the chapters and metadata copied from the original,
+# and TAG as the MKV_SHRINK global tag.
+ce_join() {
+    local out=$1 i n q list="$CE_DIR/join.txt" f
+    n=$(ce_blocks)
+    : >"$list"
+    for ((i = 0; i < n; i++)); do
+        q=$(ce_chosen "$i")
+        f="$CE_DIR/b$i.q$q.mkc"
+        [ -s "$f" ] || { log "  block $((i + 1)) has no encode"; return 1; }
+        # The concat list reads relative paths from its own folder.
+        f=$(realpath -- "$f")
+        printf "file '%s'\n" "${f//\'/\'\\\'\'}" >>"$list"
+    done
+    # The new video takes the old one's language and title. (Mapping its
+    # metadata explicitly would stop ffmpeg copying every other stream's, and
+    # fonts would lose their MIME type.)
+    local lang title
+    lang=$(ffprobe -v error -select_streams V:0 -show_entries stream_tags=language -of csv=p=0 -- "$CE_SRC")
+    title=$(ffprobe -v error -select_streams V:0 -show_entries stream_tags=title -of csv=p=0 -- "$CE_SRC")
+    quiet ffmpeg -nostdin -v error -y -f concat -safe 0 -i "$list" -i "$CE_SRC" \
+        -map 0:v:0 -map 1 -map -1:V -c copy -map_metadata 1 -map_chapters 1 \
+        -metadata:s:v:0 DURATION= ${lang:+-metadata:s:v:0 "language=$lang"} ${title:+-metadata:s:v:0 "title=$title"} \
+        -metadata MKV_SHRINK="$2" -max_muxing_queue_size 4096 -f matroska "$out"
+}

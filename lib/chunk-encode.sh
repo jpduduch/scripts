@@ -1,13 +1,13 @@
 # chunk-encode.sh - splits a video at scene cuts into blocks, encodes each
 # block on its own at a constant-quality setting, scores it against the
 # original, and joins the chosen block encodes back into one video.
-# Sourced, never executed. Used by mkv-shrink.sh.
+# Sourced, never executed. Used by mkv-shrink.sh and bd-encode.sh.
 #
 # Deterministic: cuts come from the scdet filter (frame-to-frame difference
 # over a threshold) and the file's chapters; blocks are cut by frame number;
 # the same file and settings give the same blocks, scores and choices.
 #
-# Work goes to a folder beside the video, .NAME.chunks/, kept across runs so
+# Work goes to a folder .NAME.chunks/ (beside the video unless told where), kept across runs so
 # an interrupted file resumes at the block it was on. It is reused only when
 # the settings and the video (size, mtime) are the same; otherwise rebuilt.
 #
@@ -19,19 +19,22 @@
 #   THREADS, VHEIGHT        CPU threads for VMAF; video height (4K model above 1440)
 #   CE_MEASURE_EVERY        score one frame in this many
 #   CE_MAX_LOSS, CE_MAX_STRETCH_LOSS, CE_CAMBI_MAX, CE_CAMBI_MARGIN   the limits
+#   CE_JOIN_ARGS (array, optional)      extra ffmpeg output arguments for ce_join
 
 CE_SCDET_THRESHOLD=10
 # Seeking a hair before a frame's timestamp lands exactly on that frame.
 CE_EPS=0.010
 CE_STRETCH_SECONDS=2
+[ -n "${CE_JOIN_ARGS+x}" ] || CE_JOIN_ARGS=()
 
-# ce_open SRC KEY: sets CE_SRC and CE_DIR; CE_RESUMED is yes when earlier work
-# for the same video and KEY (the settings) is there to reuse.
+# ce_open SRC KEY [PARENT]: sets CE_SRC and CE_DIR (in PARENT, else beside
+# SRC); CE_RESUMED is yes when earlier work for the same video and KEY (the
+# settings) is there to reuse.
 ce_open() {
     local dir base key
     CE_SRC=$1
     dir=$(dirname -- "$1"); base=$(basename -- "$1")
-    CE_DIR="$dir/.${base%.*}.chunks"
+    CE_DIR="${3:-$dir}/.${base%.*}.chunks"
     key="$2|$(stat -c '%s %Y' -- "$1")"
     if [ -d "$CE_DIR" ] && [ "$(cat -- "$CE_DIR/key" 2>/dev/null)" = "$key" ]; then
         CE_RESUMED=yes
@@ -158,14 +161,14 @@ ce_self() {
     [ -s "$CE_DIR/b$1.self.json" ] || ce_score "" "$CE_DIR/b$1.self.json"
 }
 
-# ce_try I Q: encodes block I at quality Q, scores it, and writes b<I>.q<Q>.res:
-# "pass|fail loss stretch cambi limit bytes". Reuses an earlier result.
-ce_try() {
-    local i=$1 q=$2 enc="$CE_DIR/b$1.q$2.mkc" res="$CE_DIR/b$1.q$2.res" js="$CE_DIR/b$1.q$2.json"
-    [ -s "$res" ] && [ -s "$enc" ] && return 0
+# ce_encode I Q: encodes the current block (ce_block I) at quality Q into
+# b<I>.q<Q>.mkc, unless that is already there.
+ce_encode() {
+    local enc="$CE_DIR/b$1.q$2.mkc"
+    [ -s "$enc" ] && return 0
     # In-band headers on every keyframe: blocks encoded apart then join cleanly.
     quiet ffmpeg -nostdin -v error -y "${CE_IN[@]}" -map 0:v:0 -frames:v "$CE_LEN" \
-        -c:v "$CE_ENC_CODEC" "${CE_ENC_OPTS[@]}" $(ce_quality_args "$q") \
+        -c:v "$CE_ENC_CODEC" "${CE_ENC_OPTS[@]}" $(ce_quality_args "$2") \
         -bsf:v dump_extra -f matroska "$enc.tmp" || { rm -f -- "$enc.tmp"; return 1; }
     local frames
     frames=$(ffprobe -v error -count_packets -select_streams v:0 -show_entries stream=nb_read_packets -of csv=p=0 "$enc.tmp")
@@ -174,6 +177,14 @@ ce_try() {
         rm -f -- "$enc.tmp"; return 1
     fi
     mv -- "$enc.tmp" "$enc"
+}
+
+# ce_try I Q: encodes block I at quality Q, scores it, and writes b<I>.q<Q>.res:
+# "pass|fail loss stretch cambi limit bytes". Reuses an earlier result.
+ce_try() {
+    local i=$1 q=$2 enc="$CE_DIR/b$1.q$2.mkc" res="$CE_DIR/b$1.q$2.res" js="$CE_DIR/b$1.q$2.json"
+    [ -s "$res" ] && [ -s "$enc" ] && return 0
+    ce_encode "$i" "$q" || return 1
     ce_score "$enc" "$js" || return 1
     local self="$CE_DIR/b$i.self.json" w
     w=$(awk -v f="$CE_FPS" -v s="$CE_STRETCH_SECONDS" -v m="$CE_MEASURE_EVERY" 'BEGIN { w = int(f * s / m + 0.5); print (w < 1 ? 1 : w) }')
@@ -253,9 +264,9 @@ ce_search() {
 # nothing passed).
 ce_chosen() { cat -- "$CE_DIR/b$1.done" 2>/dev/null; }
 
-# ce_join OUT TAG: the chosen block encodes, in order, as the video of OUT,
+# ce_join OUT [TAG]: the chosen block encodes, in order, as the video of OUT,
 # with every other stream, the chapters and metadata copied from the original,
-# and TAG as the MKV_SHRINK global tag.
+# and TAG, if given, as the MKV_SHRINK global tag.
 ce_join() {
     local out=$1 i n q list="$CE_DIR/join.txt" f
     n=$(ce_blocks)
@@ -277,5 +288,5 @@ ce_join() {
     quiet ffmpeg -nostdin -v error -y -f concat -safe 0 -i "$list" -i "$CE_SRC" \
         -map 0:v:0 -map 1 -map -1:V -c copy -map_metadata 1 -map_chapters 1 \
         -metadata:s:v:0 DURATION= ${lang:+-metadata:s:v:0 "language=$lang"} ${title:+-metadata:s:v:0 "title=$title"} \
-        -metadata MKV_SHRINK="$2" -max_muxing_queue_size 4096 -f matroska "$out"
+        ${2:+-metadata "MKV_SHRINK=$2"} "${CE_JOIN_ARGS[@]}" -max_muxing_queue_size 4096 -f matroska "$out"
 }

@@ -15,9 +15,17 @@
 #      and the size of the audio/subtitles, which are copied as they are. How
 #      much fits, zip headers included, is bd-split.sh's answer (--payload).
 #   4. Each encoder is timed on a short clip of the film. Least destructive
-#      first: x265 slow, then NVENC (the GPU); the first one projected to finish
-#      within the window, burn time included, is used. If neither does, NVENC
-#      is used anyway; without a working NVENC, x265 medium.
+#      first: x265 slow, then NVENC by blocks, then plain NVENC (the GPU); the
+#      first one projected to finish within the window, burn time included, is
+#      used. If none does, plain NVENC is used anyway; without a working NVENC,
+#      x265 medium.
+#      NVENC by blocks cuts the film at shot changes into ~3-minute blocks,
+#      measures each one (VMAF against the original) at a few quality levels,
+#      and gives each block the level that brings its worst 2-second stretch to
+#      one common loss, the lowest the disc allows. Plain NVENC at the same
+#      size starves the hardest scenes (measured: a 2-second stretch losing 24
+#      VMAF points, against under 5 by blocks). x265 slow needs none of this:
+#      its second pass spreads the bits by need, and it measured better still.
 #   5. The encode goes to ~/Videos/temp/NAME.bd.mkv, and its path is printed on
 #      stdout (everything else goes to stderr), ready for bd-burn.sh. An encode
 #      left there by an earlier run is checked and reused instead.
@@ -41,7 +49,7 @@ ESTIMATE_ONLY=no
 
 # Least destructive first. x265 beyond slow takes days on a 4K film for no
 # visible gain at the light compression a disc needs, so it is not offered.
-AUTO_OPTIONS=(slow nvenc)
+AUTO_OPTIONS=(slow blocks nvenc)
 # Used when the GPU encoder is missing: the fastest sensible x265.
 NO_NVENC_FALLBACK=medium
 X265_PRESETS=(ultrafast superfast veryfast faster fast medium slow slower veryslow placebo)
@@ -50,6 +58,17 @@ PROBE_CLIP_SECONDS=6
 PROBE_MAX_SECONDS=90
 # Timing a short clip is a rough guide; pad the projection.
 PROJECTION_PAD=1.10
+
+# NVENC by blocks: block length, the CQ levels every block is measured at, the
+# range the fit may move in, and how many frames VMAF looks at (1 in N).
+BLOCK_SECONDS=180
+BLOCK_GRID=(15 21 27)
+BLOCK_Q_MIN=8
+BLOCK_Q_MAX=40
+MEASURE_EVERY=3
+# -maxrate lifts NVENC's own cap (near 10 Mb/s) on constant-quality encodes.
+BLOCK_NVENC_OPTS=(-preset p7 -tune hq -rc vbr -multipass fullres -spatial-aq 1
+    -profile:v main10 -pix_fmt p010le -maxrate 150M -bufsize 300M)
 
 SIZE_SAFETY_PERMILLE=20              # muxing overhead and rate-control error
 BURN_BYTES_PER_SEC=$((18 * 1000 * 1000))  # BD 4x; writing and reading back
@@ -73,8 +92,13 @@ Usage: ${0##*/} [options] VIDEO
 
 Shrinks VIDEO just enough to fill the disc in the drive, as 10-bit HEVC, and
 prints the path of the encode. Audio and subtitles are copied as they are.
-The encoder is the least destructive one (x265 slow, else NVENC) that lets the
-encode plus the burn finish within --hours; each is timed on a short clip first.
+The encoder is the least destructive one that lets the encode plus the burn
+finish within --hours, each timed on a short clip first: x265 slow, else NVENC
+by blocks (each ~3-minute block measured against the original, so the hardest
+scenes keep the bits they need), else plain NVENC.
+
+NVENC by blocks keeps its work in ~/Videos/temp/.NAME.chunks/, so an
+interrupted run picks up at the block it was on.
 
 A video that takes several discs as it is is shrunk to fill one disc fewer;
 split the encode with bd-split.sh afterwards, one volume per disc. Every disc
@@ -85,7 +109,8 @@ Options:
                  stdio:/path/file.iso uses an image file instead (testing)
   --discs N      fill N discs (default: one fewer than VIDEO takes as it is)
   --hours H      time window for encode + burn, from now (default $HOURS)
-  --preset NAME  skip the choice: an x265 preset (slow, medium, ...) or nvenc
+  --preset NAME  skip the choice: an x265 preset (slow, medium, ...), blocks
+                 (NVENC by blocks) or nvenc (plain NVENC)
   --output FILE  where the encode goes (default ~/Videos/temp/NAME.bd.mkv)
   --estimate     time the encoders and show the choice, then stop
   -h, --help     this text
@@ -145,9 +170,10 @@ encode_complete() {
 
 # --------------------------------------------------------------- encoders
 
-# The ffmpeg video-encoder arguments for OPTION (an x265 preset or nvenc).
+# The ffmpeg video-encoder arguments for OPTION (an x265 preset or nvenc;
+# blocks is timed as nvenc).
 encoder_args() {
-    if [[ $1 == nvenc ]]; then
+    if [[ $1 == nvenc || $1 == blocks ]]; then
         printf '%s\n' -c:v hevc_nvenc -preset p7 -tune hq -rc vbr -multipass fullres \
             -b:v "${VIDEO_KBPS}k" -profile:v main10 -pix_fmt p010le
     else
@@ -159,7 +185,17 @@ encoder_args() {
 encoder_runs() { [[ $1 == nvenc ]] && echo 1 || echo 2; }
 
 option_title() {
-    [[ $1 == nvenc ]] && echo "NVENC p7 (GPU)" || echo "x265 $1"
+    case $1 in
+        nvenc) echo "NVENC p7 (GPU)" ;;
+        blocks) echo "NVENC p7 by blocks (GPU, measured scene by scene)" ;;
+        *) echo "x265 $1" ;;
+    esac
+}
+
+has_vmaf() {
+    local filters
+    filters=$(ffmpeg -hide_banner -filters 2>/dev/null) || return 1
+    [[ $filters == *" libvmaf "* ]]
 }
 
 # True when the GPU encoder is present and actually works here.
@@ -205,6 +241,191 @@ encode() {
     log "Encoded: $output ($(human "$(stat -c %s -- "$output")"))."
 }
 
+# ----------------------------------------------------------- NVENC by blocks
+
+# What lib/chunk-encode.sh asks of its caller.
+quiet() {
+    "$@" 2>"$WORK/cmd.log" && return 0
+    tail -n 5 "$WORK/cmd.log" | sed 's/^/        /' >&2
+    return 1
+}
+ce_quality_args() { printf '%s\n' -cq "$1" -b:v 0; }
+
+# Writes the model: for every block and every CQ in the fit's range, the
+# predicted worst-2-second loss and bytes ("block cq stretch bytes"), from the
+# grid's measurements ("block cq stretch bytes" per line in GRID_FILE):
+# straight lines between the measured levels (bytes on a log scale), carried
+# on past the ends, and kept monotonic (a higher CQ never predicts a smaller
+# loss or more bytes).
+blocks_model() {
+    awk -v qmin="$BLOCK_Q_MIN" -v qmax="$BLOCK_Q_MAX" '
+        { i = $1; k = ++n[i]; gq[i, k] = $2; gs[i, k] = $3; gb[i, k] = log($4 > 1 ? $4 : 1)
+          if (i + 1 > nb) nb = i + 1 }
+        function at(arr, i, q,    m, k, lo) {
+            m = n[i]
+            if (m == 1) return arr[i, 1]
+            lo = 1
+            for (k = 1; k < m - 1; k++) if (q > gq[i, k + 1]) lo = k + 1
+            return arr[i, lo] + (arr[i, lo + 1] - arr[i, lo]) * (q - gq[i, lo]) / (gq[i, lo + 1] - gq[i, lo])
+        }
+        END {
+            for (i = 0; i < nb; i++) {
+                ps = -1e9; pb = 1e18
+                for (q = qmin; q <= qmax; q++) {
+                    s = at(gs, i, q); b = exp(at(gb, i, q))
+                    if (s < 0) s = 0
+                    if (s < ps) s = ps
+                    if (b > pb) b = pb
+                    ps = s; pb = b
+                    printf "%d %d %.4f %d\n", i, q, s, b
+                }
+            }
+        }' "$1"
+}
+
+# Prints one CQ per block: the lowest common loss level whose predicted sizes
+# add up to BUDGET, each block at the highest (cheapest) CQ within that level.
+blocks_fit() {
+    awk -v budget="$2" -v qmin="$BLOCK_Q_MIN" -v qmax="$BLOCK_Q_MAX" '
+        { s[$1, $2] = $3; b[$1, $2] = $4; if ($1 + 1 > nb) nb = $1 + 1 }
+        function pick(level,    i, q, total) {
+            total = 0
+            for (i = 0; i < nb; i++) {
+                for (q = qmax; q > qmin && s[i, q] > level; q--);
+                choice[i] = q; total += b[i, q]
+            }
+            return total
+        }
+        END {
+            lo = 0; hi = 100
+            if (pick(hi) > budget) lo = hi
+            for (it = 0; it < 60 && lo < hi; it++) {
+                mid = (lo + hi) / 2
+                if (pick(mid) <= budget) hi = mid; else lo = mid
+            }
+            pick(hi)
+            for (i = 0; i < nb; i++) print choice[i]
+        }' "$1"
+}
+
+blocks_pred() { awk -v i="$2" -v q="$3" '$1 == i && $2 == q { print $3; exit }' "$1"; }
+
+# Encodes VIDEO into OUTPUT with NVENC by blocks, filling VIDEO_BUDGET bytes.
+encode_blocks() {
+    local output=$1 part="$1.part.mkv" n i q k total size new best bs s grid model key codec
+    # shellcheck source=lib/chunk-encode.sh
+    source "$SCRIPT_DIR/lib/chunk-encode.sh"
+    CE_ENC_CODEC=hevc_nvenc CE_ENC_OPTS=("${BLOCK_NVENC_OPTS[@]}") CE_QNAME=CQ
+    CE_MEASURE_EVERY=$MEASURE_EVERY THREADS=$(nproc)
+    # The pass/fail limits are mkv-shrink's business; here only the numbers count.
+    CE_MAX_LOSS=100 CE_MAX_STRETCH_LOSS=100 CE_CAMBI_MAX=100 CE_CAMBI_MARGIN=0
+    CE_JOIN_ARGS=()
+    i=0
+    while IFS= read -r codec; do
+        [[ $codec != mov_text ]] || CE_JOIN_ARGS+=("-c:s:$i" srt)
+        i=$((i + 1))
+    done < <(probe -select_streams s -show_entries stream=codec_name)
+
+    # The budget is not in the key: the measurements hold for any disc.
+    key="bd-encode v1 ${CE_ENC_OPTS[*]} grid=${BLOCK_GRID[*]} every=$MEASURE_EVERY block=$BLOCK_SECONDS scdet=$CE_SCDET_THRESHOLD"
+    ce_open "$VIDEO" "$key" "$TEMP_DIR" || die "Cannot make the work folder in $TEMP_DIR."
+    [[ $CE_RESUMED == no ]] || log "Resuming the block work of an earlier run ($CE_DIR)."
+    log "Looking for shot changes..."
+    ce_scan || die "The shot scan failed."
+    ce_plan "$BLOCK_SECONDS" || die "Could not plan the blocks."
+    n=$(ce_blocks)
+    log "$(ce_frame_count) frames, $(wc -l < "$CE_DIR/cuts") shot changes: $n blocks of ~${BLOCK_SECONDS}s."
+    log "Measuring each block at CQ ${BLOCK_GRID[*]} (VMAF and banding on 1 frame in $MEASURE_EVERY)..."
+    grid="$CE_DIR/grid"
+    : > "$grid"
+    for ((i = 0; i < n; i++)); do
+        ce_block "$i"
+        log "  block $((i + 1))/$n: $(awk -v t="$CE_T0" 'BEGIN { printf "%d:%02d", t / 60, t % 60 }') +$(printf '%.0f' "$CE_SECS")s"
+        ce_self "$i" || die "Could not measure the original, block $((i + 1))."
+        for q in "${BLOCK_GRID[@]}"; do
+            if [[ ! -s $CE_DIR/b$i.q$q.res ]]; then
+                ce_try "$i" "$q" || die "Encoding or measuring block $((i + 1)) at CQ $q failed."
+                # Only the numbers are kept; the fit encodes again what it picks.
+                rm -f -- "$CE_DIR/b$i.q$q.mkc"
+            fi
+            log "$(printf '    CQ %2d: loss %5.2f, worst 2s %5.2f, banding %4.1f, %6.1f Mb/s' "$q" \
+                "$(ce_result "$i" "$q" 2)" "$(ce_result "$i" "$q" 3)" "$(ce_result "$i" "$q" 4)" \
+                "$(awk -v b="$(ce_result "$i" "$q" 6)" -v s="$CE_SECS" 'BEGIN { print b * 8 / s / 1e6 }')")"
+            printf '%d %d %s %s\n' "$i" "$q" "$(ce_result "$i" "$q" 3)" "$(ce_result "$i" "$q" 6)" >> "$grid"
+        done
+    done
+    model="$CE_DIR/model"
+    blocks_model "$grid" > "$model"
+
+    local -a Q SZ
+    mapfile -t Q < <(blocks_fit "$model" "$VIDEO_BUDGET")
+    (( ${#Q[@]} == n )) || die "The fit gave ${#Q[@]} levels for $n blocks."
+    log "Fitting $(human "$VIDEO_BUDGET") of video: CQ per block ${Q[*]}; encoding..."
+    total=0
+    for ((i = 0; i < n; i++)); do
+        ce_block "$i"
+        ce_encode "$i" "${Q[i]}" || die "Encoding block $((i + 1)) failed."
+        SZ[i]=$(stat -c %s -- "$CE_DIR/b$i.q${Q[i]}.mkc")
+        total=$((total + SZ[i]))
+    done
+    # Over the budget (the prediction is a guess): a step up in CQ on the block
+    # predicted to suffer least from it, until it fits.
+    while (( total > VIDEO_BUDGET )); do
+        best=-1 bs=""
+        for ((i = 0; i < n; i++)); do
+            (( Q[i] < BLOCK_Q_MAX )) || continue
+            s=$(blocks_pred "$model" "$i" $((Q[i] + 1)))
+            if [[ -z $bs ]] || awk -v a="$s" -v b="$bs" 'BEGIN { exit !(a < b) }'; then best=$i bs=$s; fi
+        done
+        (( best >= 0 )) || die "Even CQ $BLOCK_Q_MAX everywhere does not fit $(human "$VIDEO_BUDGET")."
+        ce_block "$best"
+        ce_encode "$best" $((Q[best] + 1)) || die "Encoding block $((best + 1)) failed."
+        rm -f -- "$CE_DIR/b$best.q${Q[best]}.mkc"
+        Q[best]=$((Q[best] + 1))
+        size=$(stat -c %s -- "$CE_DIR/b$best.q${Q[best]}.mkc")
+        total=$((total - SZ[best] + size)) SZ[best]=$size
+        log "  $(human "$total") is over; block $((best + 1)) to CQ ${Q[best]}"
+    done
+    # Room left over: a step down in CQ on the block predicted to lose most,
+    # while it still fits.
+    while :; do
+        best=-1 bs=""
+        for ((i = 0; i < n; i++)); do
+            (( Q[i] > BLOCK_Q_MIN )) || continue
+            s=$(blocks_pred "$model" "$i" "${Q[i]}")
+            if [[ -z $bs ]] || awk -v a="$s" -v b="$bs" 'BEGIN { exit !(a > b) }'; then best=$i bs=$s; fi
+        done
+        (( best >= 0 )) || break
+        ce_block "$best"
+        ce_encode "$best" $((Q[best] - 1)) || die "Encoding block $((best + 1)) failed."
+        new="$CE_DIR/b$best.q$((Q[best] - 1)).mkc"
+        size=$(stat -c %s -- "$new")
+        if (( total - SZ[best] + size > VIDEO_BUDGET )); then
+            rm -f -- "$new"
+            break
+        fi
+        rm -f -- "$CE_DIR/b$best.q${Q[best]}.mkc"
+        Q[best]=$((Q[best] - 1))
+        total=$((total - SZ[best] + size)) SZ[best]=$size
+        log "  room left; block $((best + 1)) to CQ ${Q[best]} ($(human "$total"))"
+    done
+    for ((i = 0; i < n; i++)); do printf '%s\n' "${Q[i]}" > "$CE_DIR/b$i.done"; done
+    log "Chosen CQ per block: ${Q[*]} ($(human "$total") of video). Joining..."
+
+    ce_join "$part" || { rm -f -- "$part"; die "Joining the blocks failed."; }
+    k=$(ffprobe -v error -count_packets -select_streams v:0 -show_entries stream=nb_read_packets -of csv=p=0 -- "$part")
+    [[ $k == "$(ce_frame_count)" ]] ||
+        die "The joined video has $k frames, the original $(ce_frame_count). Kept for inspection: $part"
+    size=$(stat -c %s -- "$part")
+    (( size <= PAYLOAD )) ||
+        die "The joined encode ($(human "$size")) does not fit $(human "$PAYLOAD"). Kept for inspection: $part"
+    mv -- "$part" "$output"
+    encode_complete "$output" ||
+        die "The encode lasts $(duration_of "$output")s, the source ${DURATION}s. Kept for inspection: $output"
+    ce_close
+    log "Encoded: $output ($(human "$size"))."
+}
+
 # ------------------------------------------------------------------ choice
 
 # Prints the frames OPTION encodes per second, timed on a clip from the middle
@@ -213,8 +434,10 @@ encode() {
 # and x265's look-ahead delay do not count. Slow presets are stopped after
 # PROBE_MAX_SECONDS; one that has output nothing by then fails.
 probe_fps() {
-    local option=$1 marks="$WORK/probe.marks" pos line start
+    local option=$1 marks="$WORK/probe.marks" pos line start cache="$WORK/fps.$1"
     local -a enc
+    # Timed once per run, however many options ask.
+    [[ -s $cache ]] && { cat -- "$cache"; return 0; }
     mapfile -t enc < <(encoder_args "$option")
     [[ $option == nvenc ]] || enc+=(-x265-params log-level=error)
     pos=$(awk -v d="$DURATION" 'BEGIN { printf "%.3f", d / 2 }')
@@ -235,14 +458,41 @@ probe_fps() {
             if (n >= 2 && f1 > f0 && t1 > t0) printf "%.4f", (f1 - f0) / (t1 - t0)
             else if (n >= 1 && t1 > s) printf "%.4f", f1 / (t1 - s)
             else exit 1
-        }' "$marks"
+        }' "$marks" > "$cache" || { rm -f -- "$cache"; return 1; }
+    cat -- "$cache"
+}
+
+# Prints the frames per second VMAF (with banding) compares, measuring one
+# frame in MEASURE_EVERY, timed on the clip probe_fps uses against itself.
+probe_vmaf_fps() {
+    local pos start end model=""
+    pos=$(awk -v d="$DURATION" 'BEGIN { printf "%.3f", d / 2 }')
+    (( VHEIGHT <= 1440 )) || model="model='version=vmaf_4k_v0.6.1':"
+    start=$(date +%s.%N)
+    timeout -s INT -k 5 "$PROBE_MAX_SECONDS" ffmpeg -nostdin -v error \
+        -ss "$pos" -t "$PROBE_CLIP_SECONDS" -i "$VIDEO" -ss "$pos" -t "$PROBE_CLIP_SECONDS" -i "$VIDEO" \
+        -lavfi "[0:V:0]format=yuv420p[d];[1:V:0]format=yuv420p[r];[d][r]libvmaf=${model}n_threads=$(nproc):n_subsample=$MEASURE_EVERY:feature=name=cambi" \
+        -f null - 2>/dev/null || return 1
+    end=$(date +%s.%N)
+    awk -v f="$FRAMES" -v d="$DURATION" -v c="$PROBE_CLIP_SECONDS" -v a="$start" -v b="$end" \
+        'BEGIN { printf "%.4f", f / d * c / (b - a) }'
 }
 
 # Prints the projected seconds to encode the whole film with OPTION; fails when
 # it cannot be timed.
 projected_seconds() {
-    local option=$1 fps
+    local option=$1 fps vfps
     fps=$(probe_fps "$option") || return 1
+    if [[ $option == blocks ]]; then
+        vfps=$(probe_vmaf_fps) || return 1
+        log "  $(option_title "$option"): encodes $(printf '%.2f' "$fps") fps, measures $(printf '%.2f' "$vfps") fps"
+        # Each grid level is encoded and measured, the original is measured
+        # against itself, the shot scan reads it once more, and the fit encodes
+        # every block once or twice.
+        awk -v f="$FRAMES" -v g="${#BLOCK_GRID[@]}" -v e="$fps" -v v="$vfps" -v p="$PROJECTION_PAD" \
+            'BEGIN { printf "%d", f * ((g + 1.5) / e + (g + 1.5) / v) * p }'
+        return
+    fi
     log "  $(option_title "$option"): $(printf '%.2f' "$fps") fps"
     awk -v f="$FRAMES" -v r="$(encoder_runs "$option")" -v s="$fps" -v p="$PROJECTION_PAD" \
         'BEGIN { printf "%d", f * r / s * p }'
@@ -255,7 +505,10 @@ choose_preset() {
     local -a options=("${AUTO_OPTIONS[@]}")
     if ! nvenc_works; then
         log "No working NVENC here; x265 $NO_NVENC_FALLBACK takes its place."
-        options=("${options[@]/nvenc/$NO_NVENC_FALLBACK}")
+        options=(slow "$NO_NVENC_FALLBACK")
+    elif ! has_vmaf || ! command -v jq >/dev/null; then
+        log "NVENC by blocks needs libvmaf in ffmpeg and jq; it is left out."
+        options=(slow nvenc)
     fi
     log "Window: everything done by $(date -d "@$WINDOW_END" '+%a %d/%m %H:%M') (burn and verify ~$(hms "$BURN_SECONDS"))."
     log "Timing each option on a ${PROBE_CLIP_SECONDS}s clip (up to ${PROBE_MAX_SECONDS}s each)..."
@@ -353,9 +606,9 @@ parse_args() {
     VIDEO=$(realpath -- "$VIDEO")
     [[ $HOURS =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--hours wants a number, e.g. 8 or 6.5"
     [[ -z $DISCS || $DISCS =~ ^[1-9][0-9]*$ ]] || die "--discs wants a number of discs, e.g. 3"
-    if [[ -n $FORCE_PRESET && $FORCE_PRESET != nvenc &&
+    if [[ -n $FORCE_PRESET && $FORCE_PRESET != nvenc && $FORCE_PRESET != blocks &&
         " ${X265_PRESETS[*]} " != *" $FORCE_PRESET "* ]]; then
-        die "Unknown preset: $FORCE_PRESET (an x265 preset, or nvenc)."
+        die "Unknown preset: $FORCE_PRESET (an x265 preset, blocks or nvenc)."
     fi
 }
 
@@ -370,8 +623,12 @@ preflight() {
     caps=$(ffmpeg -hide_banner -encoders 2>/dev/null) || caps=''
     grep -q ' libx265 ' <<< "$caps" ||
         die "This ffmpeg has no libx265 (install ffmpeg from RPM Fusion)."
-    if [[ $FORCE_PRESET == nvenc ]]; then
+    if [[ $FORCE_PRESET == nvenc || $FORCE_PRESET == blocks ]]; then
         nvenc_works || die "NVENC was asked for, but it does not work here."
+    fi
+    if [[ $FORCE_PRESET == blocks ]]; then
+        has_vmaf || die "NVENC by blocks needs an ffmpeg with libvmaf."
+        for bin in jq realpath; do command -v "$bin" >/dev/null || die "Missing command: $bin"; done
     fi
 }
 
@@ -419,6 +676,7 @@ main() {
     [[ $DURATION =~ ^[0-9.]+$ ]] || die "Cannot read the duration of $name."
     local temp_dir
     temp_dir="$(videos_dir)/temp"
+    TEMP_DIR=$temp_dir
     [[ -n $OUTPUT ]] || OUTPUT="$temp_dir/$stem.bd.mkv"
     mkdir -p -- "$temp_dir" "$(dirname -- "$OUTPUT")"
 
@@ -441,6 +699,8 @@ main() {
     copied=$(copied_stream_bytes)
     target=$(awk -v p="$payload" -v s="$SIZE_SAFETY_PERMILLE" \
         'BEGIN { printf "%d", p * (1 - s / 1000) }')
+    VIDEO_BUDGET=$((target - copied)) PAYLOAD=$payload
+    VHEIGHT=$(probe -select_streams V:0 -show_entries stream=height)
     VIDEO_KBPS=$(awk -v t="$target" -v c="$copied" -v d="$DURATION" \
         'BEGIN { printf "%d", (t - c) * 8 / d / 1000 }')
     show_plan "$needed" "$copied" "$target"
@@ -469,7 +729,11 @@ main() {
         log "Estimate only; nothing was encoded."
         exit 0
     fi
-    encode "$PRESET" "$OUTPUT"
+    if [[ $PRESET == blocks ]]; then
+        encode_blocks "$OUTPUT"
+    else
+        encode "$PRESET" "$OUTPUT"
+    fi
     (( DISCS == 1 )) ||
         log "Fills $DISCS discs once split: bd-split.sh ${dev[*]} '$OUTPUT', then bd-burn.sh --each on the volumes."
     printf '%s\n' "$OUTPUT"

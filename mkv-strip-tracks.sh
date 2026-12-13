@@ -3,7 +3,10 @@
 # mkv-strip-tracks.sh - keeps only the movie's original-language audio and the
 # English subtitles in MKV files. Video, chapters and attachments are kept
 # untouched (nothing is re-encoded; mkvmerge just remuxes). --sub-lang keeps
-# subtitles in other languages too.
+# subtitles in other languages too. Commentary tracks (audio and subtitles) are
+# removed even in those languages: found by the Matroska "commentary" flag or
+# "comment" in the track name (also "comentário", "kommentar");
+# --keep-commentary keeps them.
 #
 # The original language comes from, in order:
 #   1. --lang, if given
@@ -37,6 +40,8 @@ preflight mkvmerge jq || exit 1
 LOOKUP=("$PY_DIR/.venv/bin/python" -I "$PY_DIR/original-language.py")
 
 KEEP_UND=no
+KEEP_COMMENTARY=no
+COMMENTARY_RE='comment|coment[aá]rio|kommentar'
 DRY_RUN=no
 LANG_ARG=""
 SUB_ARGS=()
@@ -48,7 +53,8 @@ usage() {
     cat <<HELP
 Usage: ${0##*/} [options] FILE.mkv|FOLDER...
 
-Keeps only the original-language audio and the English subtitles, in place.
+Keeps only the original-language audio and the English subtitles, in place,
+and removes commentary tracks (audio and subtitles) even in those languages.
 A FOLDER is searched recursively for .mkv files.
 
 The original language is taken from --lang, else from tracks the file flags
@@ -64,6 +70,9 @@ Options:
                    (e.g. pt,en); replaces the English default, so list
                    en too if you want it
   --keep-und       also keep tracks with no language set ("und")
+  --keep-commentary
+                   keep commentary tracks (flagged as commentary, or with
+                   "comment" in the name), which are removed by default
   -n, --dry-run    only show what would be kept and removed
   -h, --help       this text
 
@@ -80,6 +89,7 @@ while [ $# -gt 0 ]; do
         -s|--sub-lang) [ $# -ge 2 ] || die "$1 needs a language code"; SUB_ARGS+=("$2"); shift ;;
         --sub-lang=*) SUB_ARGS+=("${1#*=}") ;;
         --keep-und) KEEP_UND=yes ;;
+        --keep-commentary) KEEP_COMMENTARY=yes ;;
         -n|--dry-run) DRY_RUN=yes ;;
         -h|--help) usage; exit 0 ;;
         --) shift; FILES+=("$@"); break ;;
@@ -117,6 +127,7 @@ fi
 #   $subs    space-separated ISO 639 codes of the subtitle languages to keep
 #   $flagged "yes" to keep exactly the audio tracks flagged as original
 #   $und     "yes" to keep tracks with no language
+#   $ncom    "yes" to drop commentary tracks; $cre the name pattern for them
 JQ_DEFS='
   def lang: (.properties.language // "und");
   def ietf: (.properties.language_ietf // "");
@@ -124,19 +135,26 @@ JQ_DEFS='
   def is_lang($codes):
     lang as $l | (ietf | split("-") | .[0] // "") as $p
     | ($codes | index([$l]) != null or index([$p]) != null);
+  def is_commentary:
+    .properties.flag_commentary == true
+    or ((.properties.track_name // "") | test($cre; "i"));
   def keep:
     ($orig | split(" ") | map(select(. != ""))) as $o
-    | if .type == "audio" then
-        if $flagged == "yes" then .properties.flag_original == true
-        else is_lang($o) end
-      else is_lang($subs | split(" ") | map(select(. != ""))) end
-    or ($und == "yes" and is_und);
+    | if $ncom == "yes" and is_commentary then false
+      else
+        (if .type == "audio" then
+           if $flagged == "yes" then .properties.flag_original == true
+           else is_lang($o) end
+         else is_lang($subs | split(" ") | map(select(. != ""))) end)
+        or ($und == "yes" and is_und)
+      end;
 '
 
 # Prints "id<TAB>type<TAB>lang<TAB>keep<TAB>name" per audio/subtitle track
 # (name last: it may be empty, and read collapses consecutive tabs).
 list_tracks() {
-    jq -r --arg orig "$2" --arg flagged "$3" --arg subs "$SUB_CODES" --arg und "$KEEP_UND" "$JQ_DEFS"'
+    jq -r --arg orig "$2" --arg flagged "$3" --arg subs "$SUB_CODES" --arg und "$KEEP_UND" \
+        --arg ncom "$([ "$KEEP_COMMENTARY" = yes ] && echo no || echo yes)" --arg cre "$COMMENTARY_RE" "$JQ_DEFS"'
       .tracks[] | select(.type == "audio" or .type == "subtitles")
       | [.id, .type, (.properties.language_ietf // .properties.language // "und"),
          (if keep then "keep" else "drop" end), (.properties.track_name // "")]
@@ -204,7 +222,8 @@ process() {
 
     if [ "$audio_total" -gt 0 ] && [ ${#audio_keep[@]} -eq 0 ]; then
         log "  skip: no audio track in the original language; check --lang, or use"
-        log "        --keep-und if that track simply has no language set"
+        log "        --keep-und if that track simply has no language set, or"
+        log "        --keep-commentary if the only one is a commentary"
         return 1
     fi
     if [ "$dropped" -eq 0 ]; then

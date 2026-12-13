@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 #
 # mkv-shrink.sh - re-encodes the video of MKV files to 10-bit HEVC, as small
-# as it can be while still passing measured quality limits, drops commentary
-# audio tracks, and replaces each original with its encode once the encode is
-# checked.
+# as it can be while still passing measured quality limits, and replaces each
+# original with its encode once the encode is checked.
 #
-# Everything else is copied untouched: the other audio tracks, subtitles,
-# chapters, fonts and other attachments.
+# Only the video changes. Every audio and subtitle track, the chapters, fonts
+# and other attachments are copied untouched; choosing which tracks to keep
+# (dropping commentaries, other languages) is mkv-strip-tracks.sh's job, run
+# before this one.
 #
 # Per file, by default (the analysis):
 #   1. Scan: the whole video is decoded once, at 2 frames a second, measuring
@@ -36,12 +37,8 @@
 #
 # Then, for every file:
 #   - Skipped if the video is already HEVC or AV1.
-#   - Commentary tracks are found by the Matroska "commentary" flag or a track
-#     title with "comment" in it (also "comentário", "kommentar"). None found:
-#     nothing is dropped. They would be the only audio: none is dropped.
-#     Subtitle tracks marked the same way go with the commentary audio.
 #   - The encode goes to NAME.shrink-tmp.mkv beside the original and is checked:
-#     HEVC video, the expected track counts, the same duration, smaller than the
+#     HEVC video, the same tracks, the same duration, smaller than the
 #     original. Only then it replaces the original (one mv, so there is never a
 #     moment with neither file). Failing a check, it is deleted and the
 #     original kept.
@@ -78,11 +75,9 @@ FIXED_CRF=""
 KBPS=""
 PRESET=slow
 RECURSIVE=no
-KEEP_COMMENTARY=no
 DRY_RUN=no
 TMP_SUFFIX=.shrink-tmp.mkv
 DURATION_TOLERANCE=2
-COMMENTARY_RE='comment|coment[aá]rio|kommentar'
 THREADS=$(nproc 2>/dev/null || echo 4)
 
 X265_PRESETS=(ultrafast superfast veryfast faster fast medium slow slower veryslow)
@@ -95,8 +90,10 @@ usage() {
 Usage: ${0##*/} [options] [FOLDER|FILE.mkv]...
 
 Re-encodes the video of every .mkv in the given folders (default: the
-current one; -r for subfolders too) to 10-bit HEVC, drops commentary audio tracks, and
-replaces each original with its encode once the encode is checked.
+current one; -r for subfolders too) to 10-bit HEVC, and replaces each
+original with its encode once the encode is checked. Only the video
+changes: every other track is copied as it is (mkv-strip-tracks.sh, run
+first, chooses which tracks to keep).
 
 By default each file is analysed first: test scenes (the darkest, the most
 motion, others spread out) are encoded at several CRF values and compared with
@@ -126,7 +123,6 @@ Other:
   -r, --recursive    also go into subfolders
   --preset NAME      x265 preset (default $PRESET; medium is ~2x faster,
                      a little bigger at the same quality)
-  --keep-commentary  keep commentary audio tracks
   -n, --dry-run      analyse and show the decision, change nothing
   -h, --help         this text
 
@@ -150,7 +146,6 @@ while [ $# -gt 0 ]; do
                 --preset) PRESET=$2 ;;
             esac
             shift ;;
-        --keep-commentary) KEEP_COMMENTARY=yes ;;
         -r|--recursive) RECURSIVE=yes ;;
         -n|--dry-run) DRY_RUN=yes ;;
         -h|--help) usage; exit 0 ;;
@@ -396,40 +391,6 @@ process() {
     esac
     log "  video: $vcodec ${VHEIGHT}p${vbps:+, $(calc "$vbps / 1000000") Mb/s}"
 
-    # Commentary audio tracks, by flag or title.
-    local -a drop=() drop_subs=()
-    local n_audio idx title
-    n_audio=$(count_streams "$info" audio)
-    if [ "$KEEP_COMMENTARY" = no ]; then
-        while IFS=$'\t' read -r idx title; do
-            [ -n "$idx" ] || continue
-            drop+=("$idx")
-            log "  commentary track #$idx: ${title:-(flagged, no title)}"
-        done < <(jq -r --arg re "$COMMENTARY_RE" '
-            def title: (.tags // {}) | to_entries | map(select(.key | ascii_downcase | startswith("title"))) | .[0].value // "";
-            .streams[] | select(.codec_type == "audio")
-            | select((.disposition.comment // 0) == 1 or (title | test($re; "i")))
-            | [.index, title] | @tsv' <<<"$info")
-        if [ ${#drop[@]} -gt 0 ] && [ ${#drop[@]} -ge "$n_audio" ]; then
-            log "  every audio track looks like commentary; keeping them all"
-            drop=()
-        fi
-        [ ${#drop[@]} -gt 0 ] || log "  no commentary track to drop"
-        # Subtitles of the commentary go with it; without the commentary audio
-        # they caption nothing.
-        if [ ${#drop[@]} -gt 0 ]; then
-            while IFS=$'\t' read -r idx title; do
-                [ -n "$idx" ] || continue
-                drop_subs+=("$idx")
-                log "  commentary subtitle #$idx: ${title:-(flagged, no title)}"
-            done < <(jq -r --arg re "$COMMENTARY_RE" '
-                def title: (.tags // {}) | to_entries | map(select(.key | ascii_downcase | startswith("title"))) | .[0].value // "";
-                .streams[] | select(.codec_type == "subtitle")
-                | select((.disposition.comment // 0) == 1 or (title | test($re; "i")))
-                | [.index, title] | @tsv' <<<"$info")
-        fi
-    fi
-
     # The video setting.
     local -a rate=()
     case "$MODE" in
@@ -455,8 +416,6 @@ process() {
     esac
     if [ "$DRY_RUN" = yes ]; then DONE=$((DONE + 1)); return; fi
 
-    local -a maps=(-map 0)
-    for idx in "${drop[@]}" "${drop_subs[@]}"; do maps+=(-map "-0:$idx"); done
     # The old track statistics would describe the old video; clear them.
     local -a clear_tags=()
     local key
@@ -467,7 +426,7 @@ process() {
     log "  encoding (x265 $PRESET)..."
     CURRENT_TMP=$tmp
     local start=$SECONDS
-    if ! ffmpeg -nostdin -hide_banner -loglevel error -stats -i "$src" "${maps[@]}" \
+    if ! ffmpeg -nostdin -hide_banner -loglevel error -stats -i "$src" -map 0 \
         -c copy -c:v:0 libx265 "${X265_OPTS[@]}" "${rate[@]}" "${clear_tags[@]}" \
         -max_muxing_queue_size 4096 -f matroska "$tmp"; then
         rm -f -- "$tmp"; CURRENT_TMP=""
@@ -491,8 +450,6 @@ process() {
     if [ -z "$problem" ]; then
         for t in video audio subtitle attachment; do
             want=$(count_streams "$info" "$t")
-            [ "$t" = audio ] && want=$((want - ${#drop[@]}))
-            [ "$t" = subtitle ] && want=$((want - ${#drop_subs[@]}))
             got=$(count_streams "$out" "$t")
             [ "$want" -eq "$got" ] || { problem="$t tracks: expected $want, got $got"; break; }
         done

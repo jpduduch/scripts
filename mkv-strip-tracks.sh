@@ -19,7 +19,7 @@
 #
 # Usage: mkv-strip-tracks.sh [options] FILE.mkv|FOLDER...   (see --help)
 #
-# A folder is searched recursively for .mkv files.
+# A folder means the .mkv files directly in it; -r goes into subfolders too.
 
 set -euo pipefail
 
@@ -41,6 +41,7 @@ LOOKUP=("$PY_DIR/.venv/bin/python" -I "$PY_DIR/original-language.py")
 
 KEEP_UND=no
 KEEP_COMMENTARY=no
+RECURSIVE=no
 COMMENTARY_RE='comment|coment[aá]rio|kommentar'
 DRY_RUN=no
 LANG_ARG=""
@@ -55,7 +56,7 @@ Usage: ${0##*/} [options] FILE.mkv|FOLDER...
 
 Keeps only the original-language audio and the English subtitles, in place,
 and removes commentary tracks (audio and subtitles) even in those languages.
-A FOLDER is searched recursively for .mkv files.
+A FOLDER means the .mkv files directly in it; -r goes into subfolders too.
 
 The original language is taken from --lang, else from tracks the file flags
 as original, else looked up on Wikidata by the title and year in the file
@@ -73,6 +74,7 @@ Options:
   --keep-commentary
                    keep commentary tracks (flagged as commentary, or with
                    "comment" in the name), which are removed by default
+  -r, --recursive  also go into subfolders of a FOLDER
   -n, --dry-run    only show what would be kept and removed
   -h, --help       this text
 
@@ -90,6 +92,7 @@ while [ $# -gt 0 ]; do
         --sub-lang=*) SUB_ARGS+=("${1#*=}") ;;
         --keep-und) KEEP_UND=yes ;;
         --keep-commentary) KEEP_COMMENTARY=yes ;;
+        -r|--recursive) RECURSIVE=yes ;;
         -n|--dry-run) DRY_RUN=yes ;;
         -h|--help) usage; exit 0 ;;
         --) shift; FILES+=("$@"); break ;;
@@ -291,14 +294,16 @@ process() {
     log "  done: removed $dropped track(s), $(( (before - after) / 1048576 )) MiB saved"
 }
 
-# Expand folders into the .mkv files inside them (recursive, sorted).
+# Expand folders into the .mkv files inside them (sorted; subfolders with -r).
 EXPANDED=()
+DEPTH=(-maxdepth 1)
+[ "$RECURSIVE" = no ] || DEPTH=()
 for f in "${FILES[@]}"; do
     if [ -d "$f" ]; then
         found=0
         while IFS= read -r -d '' m; do
             EXPANDED+=("$m"); found=$((found + 1))
-        done < <(find "$f" -type f -iname '*.mkv' ! -name '.*.stripped.tmp.mkv' -print0 | sort -z)
+        done < <(find "$f" "${DEPTH[@]}" -type f -iname '*.mkv' ! -name '.*.stripped.tmp.mkv' -print0 | sort -z)
         [ "$found" -gt 0 ] || log "no .mkv files in '$f'"
     else
         EXPANDED+=("$f")

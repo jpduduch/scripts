@@ -137,13 +137,19 @@ ce_block() {
 # are cut to the block's frames and renumbered by frame index, so frames pair up
 # whatever their timestamps.
 ce_score() {
-    local model="" json=$2
+    local model="" json=$2 vlog
     local -a d_in
     [ "$VHEIGHT" -le 1440 ] || model="model='version=vmaf_4k_v0.6.1':"
     if [ -n "$1" ]; then d_in=(-i "$1"); else d_in=("${CE_IN[@]}"); fi
+    # The log path goes inside the filter graph, where a comma, colon, quote or
+    # bracket in the video's folder name would break it: the log is written to
+    # a temporary file with a plain name first, then moved beside the video.
+    vlog=$(mktemp "${TMPDIR:-/tmp}/ce-vmaf.XXXXXX") || return 1
+    case $vlog in *[!A-Za-z0-9/._-]*) rm -f -- "$vlog"; vlog=$(mktemp /tmp/ce-vmaf.XXXXXX) || return 1 ;; esac
     quiet ffmpeg -nostdin -v error "${d_in[@]}" "${CE_IN[@]}" -lavfi \
-        "[0:v]trim=end_frame=$CE_LEN,setpts=N/FRAME_RATE/TB,format=yuv420p[d];[1:v]trim=end_frame=$CE_LEN,setpts=N/FRAME_RATE/TB,format=yuv420p[r];[d][r]libvmaf=${model}n_threads=$THREADS:n_subsample=$CE_MEASURE_EVERY:feature=name=cambi:log_fmt=json:log_path=$json.tmp" \
-        -f null - || return 1
+        "[0:v]trim=end_frame=$CE_LEN,setpts=N/FRAME_RATE/TB,format=yuv420p[d];[1:v]trim=end_frame=$CE_LEN,setpts=N/FRAME_RATE/TB,format=yuv420p[r];[d][r]libvmaf=${model}n_threads=$THREADS:n_subsample=$CE_MEASURE_EVERY:feature=name=cambi:log_fmt=json:log_path=$vlog" \
+        -f null - || { rm -f -- "$vlog"; return 1; }
+    mv -- "$vlog" "$json.tmp" || { rm -f -- "$vlog"; return 1; }
     # Every frame of the block must have been compared, no more, no fewer.
     local got want
     got=$(jq '.frames | length' "$json.tmp")

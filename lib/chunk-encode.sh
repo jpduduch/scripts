@@ -288,11 +288,16 @@ ce_join() {
     # The new video takes the old one's language and title. (Mapping its
     # metadata explicitly would stop ffmpeg copying every other stream's, and
     # fonts would lose their MIME type.)
+    # -max_interleave_delta 0: the muxer writes strictly in timestamp order.
+    # By default it writes whatever has arrived once one stream runs 10 s
+    # ahead, and the original's audio and subtitles arrive faster than the
+    # joined video: a file came out with the whole episode's audio first and
+    # the video after it, which loses audio and subtitles on every seek.
     local lang title
     lang=$(ffprobe -v error -select_streams V:0 -show_entries stream_tags=language -of csv=p=0 -- "$CE_SRC")
     title=$(ffprobe -v error -select_streams V:0 -show_entries stream_tags=title -of csv=p=0 -- "$CE_SRC")
     quiet ffmpeg -nostdin -v error -y -f concat -safe 0 -i "$list" -i "$CE_SRC" \
         -map 0:v:0 -map 1 -map -1:V -c copy -map_metadata 1 -map_chapters 1 \
         -metadata:s:v:0 DURATION= ${lang:+-metadata:s:v:0 "language=$lang"} ${title:+-metadata:s:v:0 "title=$title"} \
-        ${2:+-metadata "MKV_SHRINK=$2"} "${CE_JOIN_ARGS[@]}" -max_muxing_queue_size 4096 -f matroska "$out"
+        ${2:+-metadata "MKV_SHRINK=$2"} "${CE_JOIN_ARGS[@]}" -max_muxing_queue_size 4096 -max_interleave_delta 0 -f matroska "$out"
 }

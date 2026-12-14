@@ -43,7 +43,8 @@
 #     already), or if its video is already HEVC/AV1 from elsewhere.
 #   - The encode goes to NAME.shrink-tmp.mkv beside the original and is
 #     checked: HEVC video with every frame, the same tracks, the same duration,
-#     smaller, and decodes without error. Only then it replaces the original
+#     audio stored beside the video it plays with, smaller, and decodes
+#     without error. Only then it replaces the original
 #     (one mv, so there is never a moment with neither file); it carries the
 #     MKV_SHRINK tag recording how it was made. Failing a check, it is deleted
 #     and the original kept.
@@ -79,6 +80,7 @@ RECURSIVE=no
 DRY_RUN=no
 TMP_SUFFIX=.shrink-tmp.mkv
 DURATION_TOLERANCE=2
+MAX_AV_SKEW=5          # seconds; see av_skew
 TAG_VERSION=2
 THREADS=$(nproc 2>/dev/null || echo 4)
 
@@ -222,6 +224,18 @@ count_streams() {
 }
 
 duration_of() { jq -r '.format.duration // empty' <<<"$1"; }
+
+# av_skew FILE V A: how far apart in time (seconds) FILE keeps streams V and A
+# where they sit side by side: the largest gap between a packet of A and the
+# last packet of V written before it. A well-muxed file stays under a second;
+# a player that seeks lands on the video and finds no audio near it otherwise.
+av_skew() {
+    ffprobe -v error -show_entries packet=stream_index,pts_time -of csv=p=0 -- "$1" |
+        awk -F, -v v="$2" -v a="$3" '
+            $1 == v && $2 != "N/A" { t = $2; seen = 1 }
+            $1 == a && $2 != "N/A" && seen { d = $2 - t; if (d < 0) d = -d; if (d > m) m = d }
+            END { printf "%.1f\n", m }'
+}
 
 # The MKV_SHRINK tag, whatever case the container gave its key.
 shrink_tag() { jq -r '(.format.tags // {}) | to_entries | map(select(.key | ascii_upcase == "MKV_SHRINK")) | .[0].value // empty' <<<"$1"; }
@@ -384,7 +398,7 @@ process() {
         CURRENT_TMP=$TMP
         if ! ffmpeg -nostdin -hide_banner -loglevel error -stats -i "$src" -map 0 \
             -c copy -c:v:0 "$CE_ENC_CODEC" "${CE_ENC_OPTS[@]}" "${rate[@]}" "${clear_tags[@]}" \
-            -metadata MKV_SHRINK="$TAG" -max_muxing_queue_size 4096 -f matroska "$TMP"; then
+            -metadata MKV_SHRINK="$TAG" -max_muxing_queue_size 4096 -max_interleave_delta 0 -f matroska "$TMP"; then
             rm -f -- "$TMP"; CURRENT_TMP=""
             log "  FAILED: ffmpeg stopped with an error; original kept"
             FAILED=$((FAILED + 1)); return
@@ -422,6 +436,17 @@ process() {
     if [ -z "$problem" ] && [ -n "$EXPECT_FRAMES" ]; then
         frames=$(ffprobe -v error -count_packets -select_streams v:0 -show_entries stream=nb_read_packets -of csv=p=0 -- "$TMP")
         [ "$frames" = "$EXPECT_FRAMES" ] || problem="$frames frames, the original has $EXPECT_FRAMES"
+    fi
+    if [ -z "$problem" ]; then
+        # Audio stored next to the video it plays with, not minutes away.
+        local vi ai skew
+        vi=$(jq -r '[.streams[] | select(.codec_type == "video")][0].index' <<<"$out")
+        ai=$(jq -r '[.streams[] | select(.codec_type == "audio")][0].index // empty' <<<"$out")
+        if [ -n "$ai" ]; then
+            skew=$(av_skew "$TMP" "$vi" "$ai")
+            awk -v s="$skew" -v m="$MAX_AV_SKEW" 'BEGIN { exit !(s <= m) }' ||
+                problem="audio and video are stored ${skew}s apart (at most ${MAX_AV_SKEW}s); players would lose the audio on seeks"
+        fi
     fi
     if [ -z "$problem" ]; then
         # Every frame must decode: blocks are joined, and a bad join shows here.

@@ -23,9 +23,9 @@ hand. It is safe to re-run.
 
 | Command | What it does | Needs |
 | --- | --- | --- |
-| `url-to-md.sh <url>` | Converts an online article to Markdown or RTF. Consolidates same-prefix deeplinks into one file. | venv, `pandoc` (RTF only) |
+| `url-to-md.sh <url>` | Converts an online article to Markdown or RTF. Consolidates same-prefix deeplinks into one file. Opens the output folder when done (Finder on macOS, `xdg-open` on Linux); `--no-open` skips that. | venv, `pandoc` (RTF only) |
 | `fetch-fonts.sh <url>` | Downloads the `@font-face` fonts a page uses, one folder per family. `--convert` decompresses woff/woff2 to `.otf`/`.ttf`. | venv |
-| `md-to-epub.sh` | Interactive Markdown to Kindle-friendly EPUB, with JetBrains Mono embedded and Mermaid blocks rendered to images. | `pandoc`, `magick` |
+| `md-to-epub.sh` | Interactive Markdown to Kindle-friendly EPUB, with JetBrains Mono embedded and Mermaid blocks rendered to images. Opens the folder of the EPUBs when at least one was made (Finder on macOS, `xdg-open` on Linux); `--no-open` skips that. | `pandoc`, `magick` |
 | `fetch-subtitle.sh <movie\|folder>...` | Finds a subtitle for a movie online (OpenSubtitles.com, Podnapisi, BSPlayer, via subliminal; a folder is searched recursively for videos), syncs it with ffsubsync (against the movie's own Blu-ray PGS subtitle timings when it has any, otherwise its audio) and **embeds it in the file** as a selectable, default track; nothing is re-encoded. An OCR text track of the same language left by `dvd-to-mkv.sh` is replaced. The rewritten file is checked (duration, track counts, size) before it replaces the original, which needs free space for one copy of the movie. MKV goes through `mkvmerge` (keeps Dolby Vision, chapters, attachments), MP4/M4V/MOV through ffmpeg; other formats, or `--no-embed`, keep `<movie>.<lang>.srt` beside the file instead. Default language pt-BR; `-l en` (repeatable) picks others. OpenSubtitles.com needs a free account: see `--help`. | venv, `ffmpeg`, `mkvtoolnix` (MKV) |
 | `dvd-to-mkv.sh [ORIGIN [DEST]]` | Converts DVDs (an `.iso`, a folder of them, a `VIDEO_TS` folder or `/dev/sr0`) into MKVs with every audio and subtitle track, their languages and the chapters, without re-encoding (DVD LPCM audio becomes lossless FLAC). Asks for the origin and the destination (default `~/Videos`) when not given. Converts the main (longest) title; `--title N` picks another, `--all` every title of `--min` minutes or more, leaving out a series disc's "play all" title. Each DVD subtitle (a picture) is also read with OCR (subtile-ocr + Tesseract) into a text track named `<Language> (OCR)`, kept beside the original picture track; `fetch-subtitle.sh` later replaces it with a downloaded subtitle. The OCR step is not tested yet. Nothing is overwritten; an interrupted run leaves no half-made file. Encrypted discs are not decrypted. Needs an ffmpeg with DVD support, which Fedora's lacks: `--help` shows how to install one for this script only. **Linux only.** | ffmpeg with `libdvdnav`, `mkvtoolnix`, `jq`, `tesseract` + language packs, `subtile-ocr` |
 | `mkv-strip-tracks.sh <file.mkv\|folder>...` | Keeps only the movie's **original-language audio** and the **English subtitles** (or those from `--sub-lang pt,en`) in MKV files (a folder means the files directly in it; `-r` for subfolders too), in place, and **removes commentary tracks** (audio and subtitles, flagged as commentary or with "comment" in the name; `--keep-commentary` keeps them); video, chapters and attachments are kept and nothing is re-encoded. The original language comes from `--lang`, else the tracks the file flags as original, else a Wikidata lookup by the title and year in the file name (no account needed). Files whose audio is all one language skip the lookup. The result is checked (track counts, duration) before it replaces the original, which needs free space for one copy. A file whose language is unknown, or that has no audio in it, is left untouched; `--keep-und` also keeps tracks with no language set; `-n` only shows what would change. | venv, `mkvtoolnix`, `jq` |
@@ -68,6 +68,7 @@ scripts/
 └── lib/
     ├── preflight.sh           # shared dependency check for the wrappers
     ├── chunk-encode.sh       # shot-change blocks, per-block quality search, join
+    ├── open-folder.sh        # opens a folder in Finder / xdg-open, for url-to-md and md-to-epub
     ├── removable.sh          # finds removable drives, for usb-mount/copy-videos
     ├── fonts/                # JetBrains Mono, embedded by md-to-epub.sh
     ├── autorun/              # usb-autorun docs + test suite
@@ -115,3 +116,50 @@ uv pip compile requirements.txt --generate-hashes \
     --python-version 3.12 --output-file requirements.lock
 cd ../.. && ./bootstrap.sh          # then re-test before committing
 ```
+
+## For agents
+
+### Status snapshot
+
+| State | What |
+| --- | --- |
+| Done | Every command in the table above works on its listed platforms. `url-to-md.sh` and `md-to-epub.sh` open their output folder on macOS and Linux (2026-12-09). |
+| Waiting | `dvd-to-mkv.sh`: the OCR step is not tested yet. |
+| Not started | Nothing planned. There is no live plan file; this README is the only status record. |
+
+### Files not covered above
+
+| File | What it is | When to read it |
+| --- | --- | --- |
+| `converter_ps1_ps2.sh` | Converts PS1/PS2 games (`.zip`/`.7z`/`.rar`/`.iso`/`.cue`, searched recursively) to `.chd` beside the source, then deletes the archive and folders left empty. Takes a folder or one file. Messages in Portuguese. | Before you change it; its header comment is the spec. |
+| `lib/open-folder.sh` | `open_folder DIR`: `open` on macOS, `xdg-open` (or `gio open`) on Linux, started detached. In an SSH session, with no X11/Wayland display, or with no opener installed, it only prints the path. It never fails the caller. | Before you add "open when done" to another script. |
+| `lib/autorun/README.md` | usb-autorun design notes and tests. | Before you change `usb-autorun-installer.sh`. |
+| `lib/font-fetcher/README.md` | fetch-fonts reference. | Before you change `fetch-fonts.py`. |
+| `converted/` | Default output folder of `url-to-md.sh` when it runs from this folder (git-ignored). | Never; it is user output. |
+
+### Key IDs
+
+None: no Figma files or external IDs.
+
+### Glossary
+
+| Term | Meaning |
+| --- | --- |
+| venv | The shared Python virtualenv at `lib/python/.venv`, made by `bootstrap.sh`. |
+| wrapper | A top-level `.sh` that only runs preflight and then a script in `lib/python/`. |
+| preflight | `lib/preflight.sh`: lists every missing dependency at once, with the install command for the OS. |
+| BD | Blu-ray disc (`bd-*` scripts). |
+| CHD | MAME's compressed disc image format, used by emulators. |
+
+### Working rules
+
+- Add new user-facing messages in Portuguese, like the existing ones; code comments may be in English.
+- When you change a command's behaviour, update its row in the Commands table in the same commit.
+- Scripts must run on macOS's bash 3.2: no `mapfile`, no `${var,,}`, no empty arrays under `set -u`.
+- Commit messages follow `feat(script): ...` / `fix(script): ...`.
+
+### Known gotchas
+
+- `url-to-md.sh` finds the folder to open from the Python script's final `Salvo: <path>` line on stdout. Keep progress output on stderr and keep that line's wording.
+- `md-to-epub.sh` finds `lib/` from `dirname "$0"` without following symlinks, unlike the wrappers. A symlink to it from elsewhere breaks the font and `open-folder.sh` lookups.
+- `converter_ps1_ps2.sh` has no row in the Commands table (stale; not fixed yet).

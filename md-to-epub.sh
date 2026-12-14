@@ -1,4 +1,20 @@
 #!/bin/bash
+# Uso: md-to-epub.sh [--no-open]
+# Ao terminar, abre a pasta onde os .epub foram salvos (Finder no macOS,
+# xdg-open no Linux); --no-open desliga isso.
+
+ABRIR_PASTA=true
+for _arg in "$@"; do
+    case "$_arg" in
+        --no-open) ABRIR_PASTA=false ;;
+        -h|--help)
+            echo "Uso: $(basename "$0") [--no-open]"
+            echo "  Converte .md em EPUB para Kindle (pergunta a pasta ou o arquivo)."
+            echo "  --no-open  não abre a pasta dos .epub ao terminar"
+            exit 0 ;;
+        *) echo "Opção desconhecida: $_arg (veja --help)" >&2; exit 2 ;;
+    esac
+done
 
 echo "============================================="
 echo "   GERADOR DE EPUB PARA KINDLE INTERATIVO    "
@@ -47,6 +63,8 @@ fi
 # Captura o caminho REAL e ABSOLUTO da pasta do script antes do 'cd'
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 FONTS_DIR="$SCRIPT_DIR/lib/fonts"
+# shellcheck source=lib/open-folder.sh
+. "$SCRIPT_DIR/lib/open-folder.sh"
 
 # Busca automaticamente os dois nomes mais comuns do arquivo de fonte na subpasta fonts
 if [ -f "$FONTS_DIR/JetBrainsMono.ttf" ]; then
@@ -177,6 +195,7 @@ fi
 
 # 4. Processamento dos arquivos
 encontrou_arquivos=false
+gerou_epub=false
 
 for arquivo in "${LISTA_ARQUIVOS[@]}"; do
     [ -e "$arquivo" ] || continue
@@ -255,7 +274,7 @@ for arquivo in "${LISTA_ARQUIVOS[@]}"; do
 
     if [ "$(head -n 1 "$arquivo")" = "---" ]; then
         echo "✅ '$arquivo' possui YAML. Compilando com fonte centralizada..."
-        pandoc kindle_processed_tmp.md $PARAM_FONTE -M document-css=false -M monofont="JetBrains Mono" --css=kindle_style_tmp.css -o "$nome_sem_extensao.epub"
+        pandoc kindle_processed_tmp.md $PARAM_FONTE -M document-css=false -M monofont="JetBrains Mono" --css=kindle_style_tmp.css -o "$nome_sem_extensao.epub" && gerou_epub=true
     else
         echo "🔍 '$arquivo' não tem YAML. Configure ou pule:"
         read -p "   📝 Título (Enter para '$nome_sem_extensao' | 'S' para pular): " input_title
@@ -287,7 +306,7 @@ lang: $lang
 ---
 EOF
         cat kindle_processed_tmp.md >> kindle_final_tmp.md
-        pandoc kindle_final_tmp.md $PARAM_FONTE -M document-css=false -M monofont="JetBrains Mono" --css=kindle_style_tmp.css -o "$nome_sem_extensao.epub"
+        pandoc kindle_final_tmp.md $PARAM_FONTE -M document-css=false -M monofont="JetBrains Mono" --css=kindle_style_tmp.css -o "$nome_sem_extensao.epub" && gerou_epub=true
         rm -f kindle_final_tmp.md
     fi
     rm -f kindle_processed_tmp.md kimg_*.png kmermaid_*.png
@@ -297,4 +316,7 @@ rm -f kindle_style_tmp.css
 echo "============================================="
 echo "✨ PROCESSO CONCLUÍDO COM SUCESSO!"
 echo "============================================="
+if [ "$gerou_epub" = true ] && [ "$ABRIR_PASTA" = true ]; then
+    open_folder "$PWD"
+fi
 read -p "Pressione [Enter] para fechar..."

@@ -891,6 +891,11 @@ def main():
         help="Não seguir/consolidar deeplinks same-prefix",
     )
     parser.add_argument(
+        "--no-open",
+        action="store_true",
+        help="Não abre a pasta de saída ao terminar (quem abre é o url-to-md.sh)",
+    )
+    parser.add_argument(
         "-v", "--verbose",
         action="store_true",
         help="Imprime detalhes de cada passo da extração (para diagnosticar sites problemáticos)",

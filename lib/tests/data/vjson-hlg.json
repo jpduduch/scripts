@@ -1,0 +1,10 @@
+{
+  "index": 0,
+  "codec_name": "hevc",
+  "codec_type": "video",
+  "pix_fmt": "yuv420p10le",
+  "color_range": "tv",
+  "color_space": "bt2020nc",
+  "color_transfer": "arib-std-b67",
+  "color_primaries": "bt2020"
+}

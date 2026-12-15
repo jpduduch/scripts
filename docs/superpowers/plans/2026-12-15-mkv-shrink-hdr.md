@@ -242,9 +242,10 @@ Not for a subagent: needs a person watching an HDR TV.
 
 | Item | Value |
 | --- | --- |
-| ffmpeg version | |
-| GPU / driver | |
-| mkvpropedit version | |
-| CAMBI PQ option spelling | |
-| mkvpropedit property names | |
-| hevc_nvenc writes mastering SEI | |
+| ffmpeg version | 8.1.4 (Fedora `ffmpeg-8.1.4-1.fc44`), libvmaf 3.0.0 |
+| GPU / driver | NVIDIA GeForce GTX 1650 Ti, 620.85.02 |
+| mkvpropedit version | v104.0 ('Chimera') |
+| CAMBI PQ option spelling | `eotf=pq` (libvmaf option list: `bt1886`, `pq`). In a graph: `feature='name=cambi\:eotf=pq'`. Note: the Bash tool's shell here is zsh, where `$1:l...` is a modifier; probe from bash scripts. |
+| mkvpropedit property names | `color-primaries`, `color-transfer-characteristics`, `color-matrix-coefficients`, `color-range`, `chromaticity-coordinates-{red,green,blue}-{x,y}`, `white-coordinates-{x,y}`, `max-luminance`, `min-luminance`, `max-content-light`, `max-frame-light` |
+| hevc_nvenc writes mastering SEI | yes: ffmpeg 8 hands the decoded frames' mastering and CLL side data to the encoder, and the Matroska muxer also writes them as track colour elements. |
+| Other | ffmpeg 8 ignores `-color_trc`/`-color_primaries` output flags for lavfi sources: colour properties come from the frames (`setparams`). x265 with `hdr10=1` and no `max-cll` writes a CLL SEI of 0,0 (treated as "no CLL"). x265 into Matroska keeps mastering only in-band (frame side data), not on the track. |

@@ -68,6 +68,8 @@ scripts/
 └── lib/
     ├── preflight.sh           # shared dependency check for the wrappers
     ├── chunk-encode.sh       # shot-change blocks, per-block quality search, join
+    ├── hdr.sh                # HDR10 detection, metadata, PU21 measuring filter, for mkv-shrink
+    ├── tests/                # bash tests for mkv-shrink.sh, lib/hdr.sh (assert.sh, fixtures.sh)
     ├── open-folder.sh        # opens a folder in Finder / xdg-open, for url-to-md and md-to-epub
     ├── removable.sh          # finds removable drives, for usb-mount/copy-videos
     ├── fonts/                # JetBrains Mono, embedded by md-to-epub.sh
@@ -91,7 +93,15 @@ standalone under `uv run --script` if you ever need them outside this folder.
 
 ```sh
 lib/python/.venv/bin/python -m unittest discover -s lib/autorun/tests -v
+bash lib/tests/test-hdr.sh          # lib/hdr.sh unit tests
+bash lib/tests/test-mkv-shrink.sh   # mkv-shrink.sh on synthetic videos
 ```
+
+The two bash suites are Linux + NVIDIA (NVENC) only. The first run of
+`test-mkv-shrink.sh` builds its fixtures into
+`${XDG_CACHE_HOME:-~/.cache}/mkv-shrink-tests`; pass test names to run only
+those (`bash lib/tests/test-mkv-shrink.sh t_hdr10`), and `KEEP=1` keeps a
+failing test's work folder.
 
 ## External tools
 

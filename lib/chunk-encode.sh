@@ -27,14 +27,21 @@ CE_EPS=0.010
 CE_STRETCH_SECONDS=2
 [ -n "${CE_JOIN_ARGS+x}" ] || CE_JOIN_ARGS=()
 
-# ce_open SRC KEY [PARENT]: sets CE_SRC and CE_DIR (in PARENT, else beside
-# SRC); CE_RESUMED is yes when earlier work for the same video and KEY (the
-# settings) is there to reuse.
+# ce_dir_for SRC [PARENT]: the work folder ce_open uses for SRC (in PARENT,
+# else beside SRC).
+ce_dir_for() {
+    local base
+    base=$(basename -- "$1")
+    printf '%s\n' "${2:-$(dirname -- "$1")}/.${base%.*}.chunks"
+}
+
+# ce_open SRC KEY [PARENT]: sets CE_SRC and CE_DIR (ce_dir_for); CE_RESUMED is
+# yes when earlier work for the same video and KEY (the settings) is there to
+# reuse.
 ce_open() {
-    local dir base key
+    local key
     CE_SRC=$1
-    dir=$(dirname -- "$1"); base=$(basename -- "$1")
-    CE_DIR="${3:-$dir}/.${base%.*}.chunks"
+    CE_DIR=$(ce_dir_for "$1" "${3:-}")
     key="$2|$(stat -c '%s %Y' -- "$1")"
     if [ -d "$CE_DIR" ] && [ "$(cat -- "$CE_DIR/key" 2>/dev/null)" = "$key" ]; then
         CE_RESUMED=yes

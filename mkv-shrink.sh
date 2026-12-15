@@ -66,7 +66,7 @@ MAX_LOSS=1.5
 MAX_LOW_LOSS=5
 CAMBI_MAX=4
 CAMBI_MARGIN=0.5
-BLOCK_SECONDS=180
+BLOCK_SECONDS=60
 MEASURE_EVERY=3
 MIN_SAVING=20
 
@@ -83,6 +83,8 @@ DURATION_TOLERANCE=2
 MAX_AV_SKEW=5          # seconds; see av_skew
 TAG_VERSION=2
 THREADS=$(nproc 2>/dev/null || echo 4)
+# Free space kept beyond what a file's work needs (bytes).
+SPACE_MARGIN=${MKV_SHRINK_SPACE_MARGIN:-$((2 << 30))}
 
 X265_PRESETS=(ultrafast superfast veryfast faster fast medium slow slower veryslow)
 
@@ -131,6 +133,13 @@ Skipping the analysis:
                      CRF N with --x265
   --kbps N           N kb/s for the whole file
 
+Free space: before a file is started, its folder must have room for the
+block work and the joined encode (about twice the file, less the saving
+asked for, plus 2 GiB; with --crf/--kbps, the file's size plus 2 GiB), and
+again before the join. Short of it, the file is counted as failed and left
+untouched, and the run goes on. MKV_SHRINK_SPACE_MARGIN=BYTES changes the
+2 GiB.
+
 Other:
   -r, --recursive    also go into subfolders
   -n, --dry-run      show the blocks each file would get, change nothing
@@ -173,6 +182,7 @@ for v in "$MAX_LOSS" "$MAX_LOW_LOSS" "$CAMBI_MAX" "$MIN_SAVING"; do is_num "$v" 
 [[ $MEASURE_EVERY =~ ^[1-9][0-9]*$ ]] || die "--measure-every wants a whole number"
 [ -z "$FIXED_Q" ] || [[ $FIXED_Q =~ ^[0-9]+$ && $FIXED_Q -le 51 ]] || die "--crf wants 0-51"
 [ -z "$KBPS" ] || [[ $KBPS =~ ^[1-9][0-9]*$ ]] || die "--kbps wants a whole number, e.g. 8000"
+[[ $SPACE_MARGIN =~ ^[0-9]+$ ]] || die "MKV_SHRINK_SPACE_MARGIN wants a number of bytes"
 [[ " ${X265_PRESETS[*]} " == *" $PRESET "* ]] || die "unknown x265 preset: $PRESET"
 [ "$ENCODER" = x265 ] || [ "$PRESET_SET" = no ] || die "--preset is for x265 (--x265); NVENC has fixed settings"
 
@@ -208,6 +218,20 @@ on_interrupt() {
 trap on_interrupt INT TERM
 
 human() { numfmt --to=iec --suffix=B --format='%.1f' "$1"; }
+
+# free_bytes DIR: bytes free for us in DIR's filesystem.
+free_bytes() { df -B1 --output=avail -- "$1" | tail -n 1 | tr -d ' '; }
+
+# space_ok NEED DIR WHAT: 0 when DIR has NEED bytes free; otherwise says so
+# (WHAT is what the space is for) and returns 1.
+space_ok() {
+    local have
+    have=$(free_bytes "$2")
+    [[ $have =~ ^[0-9]+$ ]] || { log "  FAILED: cannot tell the free space in $2; original kept"; return 1; }
+    [ "$have" -lt "$1" ] || return 0
+    log "  FAILED: not enough free space in $2 for $3: needs $(human "$1"), has $(human "$have"); original kept"
+    return 1
+}
 calc() { awk "BEGIN { print $1 }"; }
 
 # quiet CMD...: runs a command with its chatter kept in a log, shown only on failure.
@@ -324,6 +348,12 @@ analyse() {
         log "  skip: the video would come to $(human "$total"), under $MIN_SAVING% less than now; the original stays"
         ce_close; return 2
     fi
+    # Room for the joined file: the chosen blocks plus every other stream.
+    local src_size need
+    src_size=$(stat -c %s -- "$src")
+    need=$(awk -v t="$total" -v s="$src_size" -v b="$vbps" -v d="$dur" -v m="$SPACE_MARGIN" \
+        'BEGIN { v = (b == "" ? 0 : b * d / 8); n = t + s - v + m; printf "%.0f", (n < 0 ? 0 : n) }')
+    space_ok "$need" "$(dirname -- "$TMP")" "the join" || return 1
     log "  joining $n blocks: video $(human "$total"), ~$(calc "int($total * 8 / $dur / 100000) / 10") Mb/s"
     TAG="v$TAG_VERSION; $ENC_TITLE; $CE_QNAME per block: $qs; limits loss<=$MAX_LOSS 2s<=$MAX_LOW_LOSS banding<=$CAMBI_MAX; 1/$MEASURE_EVERY frames; $(date +%F)"
     CURRENT_TMP=$TMP
@@ -372,6 +402,24 @@ process() {
     esac
     log "  video: $vcodec ${VHEIGHT}p${vbps:+, $(calc "int($vbps / 100000) / 10") Mb/s}, $(mmss "$dur")"
 
+    # Room for the work before any of it starts: block encodes and the joined
+    # file (block work already done counts as made), or the one encode.
+    local src_size need work=0 cdir
+    src_size=$(stat -c %s -- "$src")
+    if [ "$MODE" = analysis ]; then
+        cdir=$(ce_dir_for "$src")
+        [ ! -d "$cdir" ] || work=$(du -sb -- "$cdir" | cut -f1)
+        need=$(awk -v s="$src_size" -v p="$MIN_SAVING" -v m="$SPACE_MARGIN" -v w="$work" \
+            'BEGIN { n = s * 2 * (100 - p) / 100 + m - w; printf "%.0f", (n < 0 ? 0 : n) }')
+    else
+        need=$((src_size + SPACE_MARGIN))
+    fi
+    if [ "$DRY_RUN" = yes ]; then
+        log "  would need $(human "$need") free, has $(human "$(free_bytes "$(dirname -- "$src")")")"
+    elif ! space_ok "$need" "$(dirname -- "$src")" "this file"; then
+        FAILED=$((FAILED + 1)); return
+    fi
+
     if [ "$MODE" = analysis ]; then
         analyse "$src" "$vbps" "$dur"
         case $? in
@@ -413,7 +461,7 @@ process() {
 
     # Check the encode before it replaces anything.
     log "  checking the result..."
-    local out problem="" t want got d_out src_size out_size frames
+    local out problem="" t want got d_out out_size frames
     out=$(ffprobe -v error -show_streams -show_format -of json -- "$TMP") || problem="ffprobe cannot read the encode"
     if [ -z "$problem" ]; then
         [ "$(jq -r '[.streams[] | select(.codec_type == "video")][0].codec_name' <<<"$out")" = hevc ] ||
@@ -452,7 +500,7 @@ process() {
         # Every frame must decode: blocks are joined, and a bad join shows here.
         quiet ffmpeg -nostdin -v error -xerror -i "$TMP" -map 0:v:0 -f null - || problem="the video does not decode cleanly"
     fi
-    src_size=$(stat -c %s -- "$src"); out_size=$(stat -c %s -- "$TMP")
+    out_size=$(stat -c %s -- "$TMP")
     if [ -z "$problem" ] && [ "$out_size" -ge "$src_size" ]; then
         problem="the encode ($(human "$out_size")) is not smaller than the original"
     fi

@@ -51,6 +51,27 @@ t_sdr_baseline() {
     assert_eq "$SDR_BASELINE_QS" "$qs" "SDR CQs unchanged"
 }
 
+t_default_blocks() {
+    fixture sdr
+    shrink -n "$W/sdr.mkv"
+    assert_eq 0 "$RC" "dry run: exit 0"
+    assert_contains "$LOG" "blocks of ~60 s" "default blocks are 1 minute"
+}
+
+t_no_space() {
+    fixture sdr
+    cp -- "$W/sdr.mkv" "$W/sdr2.mkv"
+    local before
+    before=$(md5sum <"$W/sdr.mkv")
+    MKV_SHRINK_SPACE_MARGIN=$((1 << 60)) shrink --block-seconds 5 "$W/sdr.mkv" "$W/sdr2.mkv"
+    assert_eq 1 "$RC" "no space: exit 1"
+    assert_eq "$before" "$(md5sum <"$W/sdr.mkv")" "no space: original untouched"
+    assert_contains "$LOG" "not enough free space" "no space: said why"
+    assert_fail "no space: no chunk folder" test -e "$W/.sdr.chunks"
+    assert_eq 2 "$(grep -c 'FAILED: not enough free space' "$W/log")" "no space: both files reported FAILED"
+    assert_contains "$LOG" "failed 2" "no space: the run went on to the second file"
+}
+
 TESTS=("$@")
 [ ${#TESTS[@]} -gt 0 ] || mapfile -t TESTS < <(declare -F | awk '$3 ~ /^t_/ && $3 != "t_done" { print $3 }')
 for t in "${TESTS[@]}"; do

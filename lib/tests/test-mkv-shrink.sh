@@ -89,6 +89,24 @@ t_hdr10() {
     assert_eq 1 "$(ffprobe -v error -select_streams a -show_entries stream=index -of csv=p=0 "$W/hdr10.mkv" | wc -l)" "hdr10: audio kept"
 }
 
+vmd5() { ffmpeg -nostdin -v error -i "$1" -map 0:v:0 -c copy -f md5 -; }
+
+t_hdr_deterministic() {
+    # The same HDR file encoded twice, apart: the same CQs and video bytes.
+    local run qs=() md5=()
+    for run in 1 2; do
+        mkdir "$W/$run"
+        fx_hdr10 "$CACHE" >/dev/null && cp -- "$CACHE/hdr10.mkv" "$W/$run/"
+        shrink --hdr --block-seconds 5 "$W/$run/hdr10.mkv"
+        assert_eq 0 "$RC" "deterministic: run $run exit 0"
+        qs+=("$(qs_of "$W/$run/hdr10.mkv")")
+        md5+=("$(vmd5 "$W/$run/hdr10.mkv")")
+    done
+    echo "    CQ per block: ${qs[0]} / ${qs[1]}"
+    assert_eq "${qs[0]}" "${qs[1]}" "deterministic: same CQs"
+    assert_eq "${md5[0]}" "${md5[1]}" "deterministic: same video bytes"
+}
+
 t_hdr10_nomaster() {
     fixture hdr10-nomaster
     shrink --hdr --block-seconds 5 "$W/hdr10-nomaster.mkv"

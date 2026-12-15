@@ -124,6 +124,43 @@ t_drop_dynamic_needs_hdr() {
     assert_contains "$LOG" "--drop-dynamic needs --hdr" "--drop-dynamic alone: said why"
 }
 
+t_orphan_chunks() {
+    fixture sdr
+    shrink --block-seconds 5 "$W/sdr.mkv"
+    assert_eq 0 "$RC" "orphan: first run exit 0"
+    mkdir "$W/.sdr.chunks" && touch "$W/.sdr.chunks/b0.q20.mkc"
+    shrink -n "$W/sdr.mkv"
+    assert_contains "$LOG" "would remove leftover block work" "orphan -n: says it would remove"
+    assert_ok "orphan -n: folder kept" test -d "$W/.sdr.chunks"
+    shrink "$W/sdr.mkv"
+    assert_eq 0 "$RC" "orphan: exit 0"
+    assert_contains "$LOG" "skip: done already" "orphan: skipped as done"
+    assert_contains "$LOG" "removing leftover block work" "orphan: says it removes"
+    assert_fail "orphan: folder gone" test -e "$W/.sdr.chunks"
+}
+
+t_resume() {
+    fixture sdr
+    local before pid i
+    before=$(md5sum <"$W/sdr.mkv")
+    # Job control: the run gets its own process group and takes SIGINT the
+    # way Ctrl-C would deliver it (a plain background job ignores SIGINT).
+    set -m
+    bash "$SHRINK" --block-seconds 5 "$W/sdr.mkv" >"$W/log1" 2>&1 &
+    pid=$!
+    set +m
+    for ((i = 0; i < 600; i++)); do [ -e "$W/.sdr.chunks/b0.done" ] && break; sleep 0.1; done
+    kill -INT -- "-$pid"
+    wait "$pid"
+    assert_eq 130 "$?" "resume: interrupted run exits 130"
+    assert_eq "$before" "$(md5sum <"$W/sdr.mkv")" "resume: original untouched"
+    assert_ok "resume: block 1 kept" test -e "$W/.sdr.chunks/b0.done"
+    shrink --block-seconds 5 "$W/sdr.mkv"
+    assert_eq 0 "$RC" "resume: second run exit 0"
+    assert_contains "$LOG" "resuming earlier work" "resume: resumed"
+    assert_eq "$SDR_BASELINE_QS" "$(qs_of "$W/sdr.mkv")" "resume: same CQs as one run"
+}
+
 TESTS=("$@")
 [ ${#TESTS[@]} -gt 0 ] || mapfile -t TESTS < <(declare -F | awk '$3 ~ /^t_/ && $3 != "t_done" { print $3 }')
 for t in "${TESTS[@]}"; do

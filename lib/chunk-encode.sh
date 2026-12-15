@@ -60,6 +60,12 @@ ce_open() {
     fi
 }
 
+# ce_commit TMP FINAL: TMP flushed to disk, then renamed FINAL. Everything a
+# resume trusts goes through here: after a power cut a renamed file could
+# otherwise hold data that never reached the disk. Non-zero (FINAL left as
+# it was) if either step fails.
+ce_commit() { sync -- "$1" && mv -- "$1" "$2"; }
+
 ce_close() { [ -n "${CE_DIR:-}" ] && rm -rf -- "$CE_DIR"; CE_DIR=""; }
 
 # ce_scan: every frame's timestamp into frames (line N = frame N-1) and the
@@ -77,7 +83,7 @@ ce_scan() {
         END { close(F); close(C) }' || return 1
     [ -s "$CE_DIR/frames.tmp" ] || return 1
     touch "$CE_DIR/cuts.tmp"
-    mv -- "$CE_DIR/cuts.tmp" "$CE_DIR/cuts" && mv -- "$CE_DIR/frames.tmp" "$CE_DIR/frames"
+    ce_commit "$CE_DIR/cuts.tmp" "$CE_DIR/cuts" && ce_commit "$CE_DIR/frames.tmp" "$CE_DIR/frames"
 }
 
 ce_frame_count() { wc -l <"$CE_DIR/frames"; }
@@ -124,7 +130,7 @@ ce_plan() {
                 print s, e - s
                 s = e
             }
-        }' "$CE_DIR/frames" "$CE_DIR/cuts" >"$CE_DIR/plan.tmp" && mv -- "$CE_DIR/plan.tmp" "$CE_DIR/plan"
+        }' "$CE_DIR/frames" "$CE_DIR/cuts" >"$CE_DIR/plan.tmp" && ce_commit "$CE_DIR/plan.tmp" "$CE_DIR/plan"
 }
 
 ce_blocks() { wc -l <"$CE_DIR/plan"; }
@@ -188,7 +194,7 @@ ce_score() {
         log "      scored $got frames, expected $want"
         rm -f -- "$json.tmp"; return 1
     fi
-    mv -- "$json.tmp" "$json"
+    ce_commit "$json.tmp" "$json"
 }
 
 # ce_self I: the original block scored against itself (the VMAF ceiling and
@@ -213,7 +219,7 @@ ce_encode() {
         log "      the encode has $frames frames, the block $CE_LEN"
         rm -f -- "$enc.tmp"; return 1
     fi
-    mv -- "$enc.tmp" "$enc"
+    ce_commit "$enc.tmp" "$enc"
 }
 
 # ce_try I Q: encodes block I at quality Q, scores it, and writes b<I>.q<Q>.res:
@@ -243,7 +249,8 @@ ce_try() {
     verdict=$(awk -v l="$loss" -v ml="$CE_MAX_LOSS" -v s="$stretch" -v ms="$CE_MAX_STRETCH_LOSS" \
         -v c="$cambi" -v mc="$limit" 'BEGIN { print (l <= ml && s <= ms && c <= mc ? "pass" : "fail") }')
     rm -f -- "$js"
-    printf '%s %s %s %s %s %s\n' "$verdict" "$loss" "$stretch" "$cambi" "$limit" "$bytes" >"$res"
+    printf '%s %s %s %s %s %s\n' "$verdict" "$loss" "$stretch" "$cambi" "$limit" "$bytes" >"$res.tmp" &&
+        ce_commit "$res.tmp" "$res"
 }
 
 # ce_result I Q FIELD: one field of a try's result (1 verdict ... 6 bytes).
@@ -294,7 +301,7 @@ ce_search() {
         [ -n "$pass" ] && [ "$f" = "$CE_DIR/b$i.q$pass.mkc" ] && continue
         rm -f -- "$f"
     done
-    printf '%s\n' "${pass:-none}" >"$CE_DIR/b$i.done"
+    printf '%s\n' "${pass:-none}" >"$CE_DIR/b$i.done.tmp" && ce_commit "$CE_DIR/b$i.done.tmp" "$CE_DIR/b$i.done"
 }
 
 # ce_chosen I: the quality chosen for block I ("" if not decided, "none" if

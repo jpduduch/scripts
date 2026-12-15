@@ -430,7 +430,18 @@ process() {
         { log "  FAILED: ffprobe cannot read it"; FAILED=$((FAILED + 1)); return; }
     local done_tag
     done_tag=$(shrink_tag "$info")
-    if [ -n "$done_tag" ]; then log "  skip: done already ($done_tag)"; SKIPPED=$((SKIPPED + 1)); return; fi
+    if [ -n "$done_tag" ]; then
+        log "  skip: done already ($done_tag)"; SKIPPED=$((SKIPPED + 1))
+        # Power lost between the final rename and the clean-up leaves the
+        # block work behind.
+        local left
+        left=$(ce_dir_for "$src")
+        if [ -d "$left" ]; then
+            if [ "$DRY_RUN" = yes ]; then log "  would remove leftover block work ($left)"
+            else log "  removing leftover block work ($left)"; rm -rf -- "$left"; fi
+        fi
+        return
+    fi
 
     # The main video: the first video stream that is not a cover picture.
     local vjson vcodec vbps dur

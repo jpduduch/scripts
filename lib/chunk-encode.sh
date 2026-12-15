@@ -20,12 +20,19 @@
 #   CE_MEASURE_EVERY        score one frame in this many
 #   CE_MAX_LOSS, CE_MAX_STRETCH_LOSS, CE_CAMBI_MAX, CE_CAMBI_MARGIN   the limits
 #   CE_JOIN_ARGS (array, optional)      extra ffmpeg output arguments for ce_join
+#   CE_SCORE_PREP (optional)  filter each side goes through before VMAF
+#                             (default format=yuv420p; mkv-shrink --hdr: PU21)
+#   CE_CAMBI_EOTF (optional)  empty (default): CAMBI is measured in the same
+#                             pass as VMAF, on the prepared frames. pq: CAMBI
+#                             is measured in a second pass, on the untouched
+#                             10-bit frames, with the PQ curve
 
 CE_SCDET_THRESHOLD=10
 # Seeking a hair before a frame's timestamp lands exactly on that frame.
 CE_EPS=0.010
 CE_STRETCH_SECONDS=2
 [ -n "${CE_JOIN_ARGS+x}" ] || CE_JOIN_ARGS=()
+: "${CE_SCORE_PREP:=format=yuv420p}" "${CE_CAMBI_EOTF:=}"
 
 # ce_dir_for SRC [PARENT]: the work folder ce_open uses for SRC (in PARENT,
 # else beside SRC).
@@ -144,7 +151,7 @@ ce_block() {
 # are cut to the block's frames and renumbered by frame index, so frames pair up
 # whatever their timestamps.
 ce_score() {
-    local model="" json=$2 vlog
+    local model="" json=$2 vlog clog="" graph cut
     local -a d_in
     [ "$VHEIGHT" -le 1440 ] || model="model='version=vmaf_4k_v0.6.1':"
     if [ -n "$1" ]; then d_in=(-i "$1"); else d_in=("${CE_IN[@]}"); fi
@@ -153,15 +160,31 @@ ce_score() {
     # a temporary file with a plain name first, then moved beside the video.
     vlog=$(mktemp "${TMPDIR:-/tmp}/ce-vmaf.XXXXXX") || return 1
     case $vlog in *[!A-Za-z0-9/._-]*) rm -f -- "$vlog"; vlog=$(mktemp /tmp/ce-vmaf.XXXXXX) || return 1 ;; esac
-    quiet ffmpeg -nostdin -v error "${d_in[@]}" "${CE_IN[@]}" -lavfi \
-        "[0:v]trim=end_frame=$CE_LEN,setpts=N/FRAME_RATE/TB,format=yuv420p[d];[1:v]trim=end_frame=$CE_LEN,setpts=N/FRAME_RATE/TB,format=yuv420p[r];[d][r]libvmaf=${model}n_threads=$THREADS:n_subsample=$CE_MEASURE_EVERY:feature=name=cambi:log_fmt=json:log_path=$vlog" \
-        -f null - || { rm -f -- "$vlog"; return 1; }
+    cut="trim=end_frame=$CE_LEN,setpts=N/FRAME_RATE/TB"
+    if [ -z "$CE_CAMBI_EOTF" ]; then
+        graph="[0:v]$cut,$CE_SCORE_PREP[d];[1:v]$cut,$CE_SCORE_PREP[r];[d][r]libvmaf=${model}n_threads=$THREADS:n_subsample=$CE_MEASURE_EVERY:feature=name=cambi:log_fmt=json:log_path=$vlog"
+        quiet ffmpeg -nostdin -v error "${d_in[@]}" "${CE_IN[@]}" -lavfi "$graph" \
+            -f null - || { rm -f -- "$vlog"; return 1; }
+    else
+        # VMAF on the prepared frames; CAMBI (alone: no model) on the 10-bit
+        # frames as they are, with the given transfer curve.
+        clog=$(mktemp "${vlog%/*}/ce-cambi.XXXXXX") || { rm -f -- "$vlog"; return 1; }
+        graph="[0:v]$cut,split[d0][d1];[1:v]$cut,split[r0][r1];[d0]$CE_SCORE_PREP[d];[r0]$CE_SCORE_PREP[r];[d][r]libvmaf=${model}n_threads=$THREADS:n_subsample=$CE_MEASURE_EVERY:log_fmt=json:log_path=$vlog[o1];[d1]format=yuv420p10le[dc];[r1]format=yuv420p10le[rc];[dc][rc]libvmaf=model='':n_threads=$THREADS:n_subsample=$CE_MEASURE_EVERY:feature='name=cambi\\:eotf=$CE_CAMBI_EOTF':log_fmt=json:log_path=$clog[o2]"
+        if ! quiet ffmpeg -nostdin -v error "${d_in[@]}" "${CE_IN[@]}" -lavfi "$graph" \
+            -map '[o1]' -map '[o2]' -f null - ||
+            ! jq --slurpfile c "$clog" '.pooled_metrics.cambi = $c[0].pooled_metrics.cambi
+                | .frames |= [range(length) as $i | .[$i] | .metrics.cambi = $c[0].frames[$i].metrics.cambi]' \
+                "$vlog" >"$vlog.m"; then
+            rm -f -- "$vlog" "$vlog.m" "$clog"; return 1
+        fi
+        mv -- "$vlog.m" "$vlog"; rm -f -- "$clog"
+    fi
     mv -- "$vlog" "$json.tmp" || { rm -f -- "$vlog"; return 1; }
     # Every frame of the block must have been compared, no more, no fewer.
     local got want
     got=$(jq '.frames | length' "$json.tmp")
     want=$(( (CE_LEN + CE_MEASURE_EVERY - 1) / CE_MEASURE_EVERY ))
-    if [ "$got" -ne "$want" ]; then
+    if [ "$got" -ne "$want" ] || [ "$(jq '[.frames[] | select(.metrics.cambi == null)] | length' "$json.tmp")" -ne 0 ]; then
         log "      scored $got frames, expected $want"
         rm -f -- "$json.tmp"; return 1
     fi

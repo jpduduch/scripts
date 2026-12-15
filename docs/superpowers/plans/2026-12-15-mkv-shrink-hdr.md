@@ -2,6 +2,8 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+> **Status 2026-12-15: Tasks 1–6 done on the Linux PC; Task 7 (calibration) open.**
+>
 > **Run this on the Linux PC with the NVIDIA GPU.** The plan was written on a
 > MacBook that cannot run `mkv-shrink.sh` (no NVENC, Linux-only tools such as
 > `df --output`, `stat -c`, `nproc`). Nothing here has been run yet.
@@ -81,16 +83,16 @@
   - `fx_hdr_ffv1 DIR` → `hdr-ffv1.mkv`: 2 s of `testsrc2` 320x180, `-c:v ffv1 -pix_fmt yuv420p10le` with the same three colour flags (an HDR file that is not HEVC).
 - Produces (`test-mkv-shrink.sh`): runs each `t_*` function in a fresh `mktemp -d` work folder, copies fixtures from a cache folder `${XDG_CACHE_HOME:-~/.cache}/mkv-shrink-tests` (built once), calls `mkv-shrink.sh` with `--block-seconds 5`.
 
-- [ ] **Step 1: Probe the environment and record the answers** in "Probe results" at the bottom of this plan:
+- [x] **Step 1: Probe the environment and record the answers** in "Probe results" at the bottom of this plan:
   - `ffmpeg -version | head -1`, `nvidia-smi --query-gpu=name,driver_version --format=csv,noheader`, `mkvpropedit --version`.
   - CAMBI PQ option: run `ffmpeg -h filter=libvmaf` and libvmaf's CAMBI docs for the installed version; then confirm by running a 1-frame `libvmaf=feature=name=cambi\\:eotf=pq` (try `eotf=pq`, then any other spelling the docs give). Record the working spelling, or "none" (then `--hdr` will refuse to start, per D9).
   - `mkvpropedit -l | grep -iE 'colour|chromaticity|white|luminance|light'`: record the exact property names for primaries, transfer, matrix, range, the 8 chromaticity coordinates, max/min luminance, max content light, max frame light.
   - Whether hevc_nvenc writes mastering SEI: encode 1 s of `fx_hdr10` with `hevc_nvenc` and check `ffprobe -show_frames -read_intervals %+#1` for "Mastering display metadata". Record yes/no (informational; D11 writes it with mkvpropedit either way).
-- [ ] **Step 2: Write `assert.sh` and `fixtures.sh`** with the interfaces above.
-- [ ] **Step 3: Write `test-mkv-shrink.sh` with one test** `t_sdr_baseline`: runs `mkv-shrink.sh --block-seconds 5 sdr.mkv`, reads the `MKV_SHRINK` tag, extracts the text after `CQ per block: ` up to `;`, prints it.
-- [ ] **Step 4: Run it on the current code** — `bash lib/tests/test-mkv-shrink.sh` — and paste the printed CQ list into the test as `SDR_BASELINE_QS="..."`; change the test to `assert_eq "$SDR_BASELINE_QS" "$qs" "SDR CQs unchanged"`. Expected now: PASS.
-- [ ] **Step 5: README** — Tests section gets the two new commands (`bash lib/tests/test-hdr.sh`, `bash lib/tests/test-mkv-shrink.sh`, Linux + NVIDIA only, first run builds fixtures); Layout gets `lib/hdr.sh` and `lib/tests/`.
-- [ ] **Step 6: Commit** `test(mkv-shrink): fixtures and SDR baseline`
+- [x] **Step 2: Write `assert.sh` and `fixtures.sh`** with the interfaces above.
+- [x] **Step 3: Write `test-mkv-shrink.sh` with one test** `t_sdr_baseline`: runs `mkv-shrink.sh --block-seconds 5 sdr.mkv`, reads the `MKV_SHRINK` tag, extracts the text after `CQ per block: ` up to `;`, prints it.
+- [x] **Step 4: Run it on the current code** — `bash lib/tests/test-mkv-shrink.sh` — and paste the printed CQ list into the test as `SDR_BASELINE_QS="..."`; change the test to `assert_eq "$SDR_BASELINE_QS" "$qs" "SDR CQs unchanged"`. Expected now: PASS.
+- [x] **Step 5: README** — Tests section gets the two new commands (`bash lib/tests/test-hdr.sh`, `bash lib/tests/test-mkv-shrink.sh`, Linux + NVIDIA only, first run builds fixtures); Layout gets `lib/hdr.sh` and `lib/tests/`.
+- [x] **Step 6: Commit** `test(mkv-shrink): fixtures and SDR baseline`
 
 ### Task 2: 1-minute blocks and the disk-space guard
 
@@ -101,13 +103,13 @@
 - Produces (`lib/chunk-encode.sh`): `ce_dir_for SRC [PARENT]` → prints the chunk folder path `ce_open` uses (`${PARENT:-dirname SRC}/.${base%.*}.chunks`); `ce_open` calls it.
 - Produces (`mkv-shrink.sh`): `SPACE_MARGIN` (bytes, D3), `free_bytes DIR` → integer from `df -B1 --output=avail -- DIR | tail -n 1`; `space_ok NEED DIR WHAT` → 0 if enough, else logs `  FAILED: not enough free space in DIR for WHAT: needs X, has Y; original kept` (sizes via `human`) and returns 1.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
   - `t_default_blocks`: `mkv-shrink.sh -n sdr.mkv` (no `--block-seconds`) on a 20 s fixture → log contains `blocks of ~60 s`.
   - `t_no_space`: `MKV_SHRINK_SPACE_MARGIN=$((1 << 60)) mkv-shrink.sh --block-seconds 5 sdr.mkv` → exit status 1; `md5sum` unchanged; log contains `not enough free space`; no `.sdr.chunks` folder; and with two files given (`sdr.mkv` and a copy `sdr2.mkv`) both are reported FAILED (the run goes on after the first).
-- [ ] **Step 2: Run** `bash lib/tests/test-mkv-shrink.sh` → both FAIL (`~180 s`; file gets encoded).
-- [ ] **Step 3: Implement**: `BLOCK_SECONDS=60`; `ce_dir_for`; `free_bytes`, `space_ok`; in `process`, after the skip checks and before `analyse`/the fixed encode, the D3 check (skipped under `-n`; under `-n` log `  would need X free, has Y` instead); in `analyse`, the D4 check right before `ce_join` (return 1, chunk work kept). Update `--help` (block default, a line on the space check and `MKV_SHRINK_SPACE_MARGIN`) and the README row ("blocks of ~1 min", the space check).
-- [ ] **Step 4: Run** the test file → all PASS, `t_sdr_baseline` included (it passes `--block-seconds 5`, so D1 does not move it).
-- [ ] **Step 5: Commit** `feat(mkv-shrink): 1-minute blocks, check free space before each file`
+- [x] **Step 2: Run** `bash lib/tests/test-mkv-shrink.sh` → both FAIL (`~180 s`; file gets encoded).
+- [x] **Step 3: Implement**: `BLOCK_SECONDS=60`; `ce_dir_for`; `free_bytes`, `space_ok`; in `process`, after the skip checks and before `analyse`/the fixed encode, the D3 check (skipped under `-n`; under `-n` log `  would need X free, has Y` instead); in `analyse`, the D4 check right before `ce_join` (return 1, chunk work kept). Update `--help` (block default, a line on the space check and `MKV_SHRINK_SPACE_MARGIN`) and the README row ("blocks of ~1 min", the space check).
+- [x] **Step 4: Run** the test file → all PASS, `t_sdr_baseline` included (it passes `--block-seconds 5`, so D1 does not move it).
+- [x] **Step 5: Commit** `feat(mkv-shrink): 1-minute blocks, check free space before each file`
 
 ### Task 3: `lib/hdr.sh` — detection and metadata helpers
 
@@ -123,16 +125,16 @@
   - `hdr_mkvpropedit_args STATIC_JSON` → one argument per line, starting `--edit` `track:v1`, then `--set` `NAME=VALUE` pairs with the property names recorded in Task 1: primaries 9, transfer 16, matrix 9, range 1 (broadcast), then mastering and CLL values when present.
   - `HDR_NVENC_ARGS` (array): `-color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc -color_range tv`.
 
-- [ ] **Step 1: Write the JSON fixtures.** Mastering side data object, used by `vjson-hdr10`/`frames-hdr10`: `{"side_data_type":"Mastering display metadata","red_x":"34000/50000","red_y":"16000/50000","green_x":"13250/50000","green_y":"34500/50000","blue_x":"7500/50000","blue_y":"3000/50000","white_point_x":"15635/50000","white_point_y":"16450/50000","min_luminance":"50/10000","max_luminance":"10000000/10000"}`; CLL: `{"side_data_type":"Content light level metadata","max_content":1000,"max_average":400}`. `vjson-dv` adds `{"side_data_type":"DOVI configuration record","dv_profile":7}` to an hdr10 stream; `frames-hdr10plus` has a frame with `{"side_data_type":"HDR Dynamic Metadata SMPTE2094-40 (HDR10+)"}`.
-- [ ] **Step 2: Write the failing tests** in `test-hdr.sh` (sources `lib/hdr.sh` and `assert.sh`):
+- [x] **Step 1: Write the JSON fixtures.** Mastering side data object, used by `vjson-hdr10`/`frames-hdr10`: `{"side_data_type":"Mastering display metadata","red_x":"34000/50000","red_y":"16000/50000","green_x":"13250/50000","green_y":"34500/50000","blue_x":"7500/50000","blue_y":"3000/50000","white_point_x":"15635/50000","white_point_y":"16450/50000","min_luminance":"50/10000","max_luminance":"10000000/10000"}`; CLL: `{"side_data_type":"Content light level metadata","max_content":1000,"max_average":400}`. `vjson-dv` adds `{"side_data_type":"DOVI configuration record","dv_profile":7}` to an hdr10 stream; `frames-hdr10plus` has a frame with `{"side_data_type":"HDR Dynamic Metadata SMPTE2094-40 (HDR10+)"}`.
+- [x] **Step 2: Write the failing tests** in `test-hdr.sh` (sources `lib/hdr.sh` and `assert.sh`):
   - `hdr_kind`: sdr→`sdr`, hdr10→`hdr10`, hlg→`hlg`, dv (with hdr10plus frames too)→`dolbyvision`, hdr10 + hdr10plus frames→`hdr10plus`.
   - `hdr_static` on hdr10: `.master.rx` = 0.68, `.master.lmax` = 1000, `.master.lmin` = 0.005, `.cll.max_content` = 1000; with `frames-none` and a stream lacking side data → `{"master":null,"cll":null}`.
   - `hdr_x265_params` on that → contains `master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50)` and `max-cll=1000,400`; on the null one → contains neither.
   - `hdr_mkvpropedit_args` on hdr10 → contains `--edit`, `track:v1`, the transfer property `=16`, and the max-content-light property `=1000`.
-- [ ] **Step 3: Run** `bash lib/tests/test-hdr.sh` → FAIL (`lib/hdr.sh` missing).
-- [ ] **Step 4: Implement `lib/hdr.sh`** with jq for parsing; fractions `"a/b"` evaluated in jq.
-- [ ] **Step 5: Run** → PASS.
-- [ ] **Step 6: Commit** `feat(mkv-shrink): HDR detection and metadata helpers`
+- [x] **Step 3: Run** `bash lib/tests/test-hdr.sh` → FAIL (`lib/hdr.sh` missing).
+- [x] **Step 4: Implement `lib/hdr.sh`** with jq for parsing; fractions `"a/b"` evaluated in jq.
+- [x] **Step 5: Run** → PASS.
+- [x] **Step 6: Commit** `feat(mkv-shrink): HDR detection and metadata helpers`
 
 ### Task 4: PU21 measuring and PQ CAMBI in the block scorer
 
@@ -161,12 +163,12 @@ out = clip(round(1023 * PU / PU(HDR_PEAK)), 0, 1023)
 
 Before using the `p` values, check them against `pu21_encoder` in https://github.com/gfxdisp/pu21 (type `banding_glare`) and note the commit in a comment. Sanity anchors: PU(100) ≈ 256.4, PU(1000) ≈ 420.1, PU(10000) ≈ 595.5.
 
-- [ ] **Step 1: Write the failing tests** in `test-hdr.sh`, feeding one flat 10-bit frame through the chain (`nullsrc=s=16x16,format=yuv420p10le,geq=lum=CODE:cb=512:cr=512,<prep>`, `-f rawvideo`, read the first luma sample with `od -An -tu2 -N2`):
+- [x] **Step 1: Write the failing tests** in `test-hdr.sh`, feeding one flat 10-bit frame through the chain (`nullsrc=s=16x16,format=yuv420p10le,geq=lum=CODE:cb=512:cr=512,<prep>`, `-f rawvideo`, read the first luma sample with `od -An -tu2 -N2`):
   - code 64 → 0; code 509 (≈100 nits) → 620–630; code 723 (≈1000 nits) → 1023; code 940 → 1023; codes 100, 300, 500, 700 strictly increasing.
-- [ ] **Step 2: Run** → FAIL (no `hdr_pu21_prep`).
-- [ ] **Step 3: Implement** `hdr_pu21_prep` (build the expression with `printf` from the constants; single-quote it inside the graph so its commas survive) and `hdr_cambi_supported`; add the two knobs to `ce_score`. With both knobs at their defaults, the ffmpeg argument list must equal today's.
-- [ ] **Step 4: Run** `bash lib/tests/test-hdr.sh` and `bash lib/tests/test-mkv-shrink.sh` → PASS, `t_sdr_baseline` unchanged. That baseline runs `ce_score` with the knobs unset, the same path `bd-encode.sh` takes, so it also guards `bd-encode.sh` (which needs a disc in the drive to run end to end).
-- [ ] **Step 5: Commit** `feat(mkv-shrink): PU21 and PQ-CAMBI scoring for HDR in chunk-encode`
+- [x] **Step 2: Run** → FAIL (no `hdr_pu21_prep`).
+- [x] **Step 3: Implement** `hdr_pu21_prep` (build the expression with `printf` from the constants; single-quote it inside the graph so its commas survive) and `hdr_cambi_supported`; add the two knobs to `ce_score`. With both knobs at their defaults, the ffmpeg argument list must equal today's.
+- [x] **Step 4: Run** `bash lib/tests/test-hdr.sh` and `bash lib/tests/test-mkv-shrink.sh` → PASS, `t_sdr_baseline` unchanged. That baseline runs `ce_score` with the knobs unset, the same path `bd-encode.sh` takes, so it also guards `bd-encode.sh` (which needs a disc in the drive to run end to end).
+- [x] **Step 5: Commit** `feat(mkv-shrink): PU21 and PQ-CAMBI scoring for HDR in chunk-encode`
 
 ### Task 5: Wire `--hdr` into `mkv-shrink.sh`
 
@@ -193,18 +195,18 @@ Before using the `p` values, check them against `pu21_encoder` in https://github
   - Result check (D12): output stream `color_transfer == smpte2084`, `color_primaries == bt2020`, and a "Mastering display metadata" in its stream side data when `STATIC_JSON.master` is set. Failure message `HDR metadata missing in the encode`.
   - Tag: `ENC_TITLE` part becomes e.g. `NVENC (GPU), HDR10` and gains `, dropped dolbyvision` when D7 applied.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
   - `t_hdr10`: `--hdr --block-seconds 5 hdr10.mkv` → exit 0; output codec hevc; `color_transfer` smpte2084; stream side data has mastering display with `max_luminance` 10000000/10000; tag contains `HDR10`; audio track count 1.
   - `t_hdr10_nomaster`: same on `hdr10-nomaster.mkv` → exit 0, colour tags present, no mastering side data.
   - `t_hdr_without_flag`: `hdr10.mkv` and `hdr-ffv1.mkv` without `--hdr` → both skipped (`HDR video`), md5 unchanged.
   - `t_hdr_ffv1`: `--hdr hdr-ffv1.mkv` → encoded (non-HEVC HDR source is taken).
   - `t_drop_dynamic_needs_hdr`: `--drop-dynamic` alone → exit non-zero, message `--drop-dynamic needs --hdr`.
   - `t_sdr_baseline` stays.
-- [ ] **Step 2: Run** → the new tests FAIL.
-- [ ] **Step 3: Implement** per the interfaces; update `--help` (`--hdr`, `--drop-dynamic`, the HDR skip rules, mkvpropedit needed for `--hdr`) and the README row (HDR10 support, the skip rules, Needs column `mkvtoolnix` required with `--hdr`).
-- [ ] **Step 4: README beyond the row**: status snapshot says `--hdr` is done but **not calibrated** (Task 7 pending) and this plan stays the live plan until then; Known gotchas get: HDR limits are on a PU21 scale, not comparable with SDR VMAF numbers; DV/HDR10+ are dropped only with `--drop-dynamic`; `.chunks` folders made with 3-minute blocks are rebuilt, not resumed (the settings key changed). Glossary gets PQ, HDR10, HDR10+, DV, PU21, CAMBI, MaxCLL/MaxFALL.
-- [ ] **Step 5: Run** both test files → all PASS.
-- [ ] **Step 6: Commit** `feat(mkv-shrink): --hdr mode for HDR10, --drop-dynamic`
+- [x] **Step 2: Run** → the new tests FAIL.
+- [x] **Step 3: Implement** per the interfaces; update `--help` (`--hdr`, `--drop-dynamic`, the HDR skip rules, mkvpropedit needed for `--hdr`) and the README row (HDR10 support, the skip rules, Needs column `mkvtoolnix` required with `--hdr`).
+- [x] **Step 4: README beyond the row**: status snapshot says `--hdr` is done but **not calibrated** (Task 7 pending) and this plan stays the live plan until then; Known gotchas get: HDR limits are on a PU21 scale, not comparable with SDR VMAF numbers; DV/HDR10+ are dropped only with `--drop-dynamic`; `.chunks` folders made with 3-minute blocks are rebuilt, not resumed (the settings key changed). Glossary gets PQ, HDR10, HDR10+, DV, PU21, CAMBI, MaxCLL/MaxFALL.
+- [x] **Step 5: Run** both test files → all PASS.
+- [x] **Step 6: Commit** `feat(mkv-shrink): --hdr mode for HDR10, --drop-dynamic`
 
 ### Task 6: Survive power loss: flushed block work, orphan chunk folders
 
@@ -215,15 +217,15 @@ Before using the `p` values, check them against `pu21_encoder` in https://github
 - Consumes: `ce_dir_for SRC [PARENT]` (Task 2).
 - Produces (`lib/chunk-encode.sh`): `ce_commit TMP FINAL` → `sync -- TMP && mv -- TMP FINAL`; returns non-zero (and leaves FINAL untouched) if either fails. Every write listed in D14 goes through it; `.res` and `.done` are first written to `.tmp` names.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
   - `t_orphan_chunks`: shrink `sdr.mkv` (`--block-seconds 5`); then `mkdir .sdr.chunks && touch .sdr.chunks/b0.q20.mkc`; run again → exit 0, log contains `skip: done already` and `removing leftover block work`, `.sdr.chunks` gone. Same setup with `-n` → folder still there, log contains `would remove leftover block work`.
   - `t_resume`: start `mkv-shrink.sh --block-seconds 5 sdr.mkv` in the background; once `.sdr.chunks/b0.done` exists, send it SIGINT and wait; assert the original md5 is unchanged and `.sdr.chunks/b0.done` is still there; run again to the end → log contains `resuming earlier work`, and the tag's CQ list equals `SDR_BASELINE_QS`. (Resume had no test before; this pins it.)
-- [ ] **Step 2: Run** → `t_orphan_chunks` FAILS (folder left behind); `t_resume` should already PASS (it guards the refactor in Step 3).
-- [ ] **Step 3: Implement** D13 in the done-tag skip of `process` (`rm -rf` the folder from `ce_dir_for`, only when it exists, only without `-n`), and D14 with `ce_commit`.
-- [ ] **Step 4: Check the flushes happen**, if `strace` is installed: `strace -f -e trace=fsync,fdatasync,syncfs -o /tmp/st.log mkv-shrink.sh --block-seconds 5 sdr.mkv` on a fresh copy → `/tmp/st.log` shows at least one flush per block encode. Without `strace`, say so in the task report; do not install it.
-- [ ] **Step 5: Run** both test files → all PASS, `t_sdr_baseline` unchanged (the bytes written do not change, only when they reach the disk).
-- [ ] **Step 6: README**: the mkv-shrink row says interrupted work survives a power cut, and a done file's leftover block folder is removed on the next run.
-- [ ] **Step 7: Commit** `fix(mkv-shrink): flush block work before trusting it, clean orphan chunk folders`
+- [x] **Step 2: Run** → `t_orphan_chunks` FAILS (folder left behind); `t_resume` should already PASS (it guards the refactor in Step 3).
+- [x] **Step 3: Implement** D13 in the done-tag skip of `process` (`rm -rf` the folder from `ce_dir_for`, only when it exists, only without `-n`), and D14 with `ce_commit`.
+- [x] **Step 4: Check the flushes happen**, if `strace` is installed: `strace -f -e trace=fsync,fdatasync,syncfs -o /tmp/st.log mkv-shrink.sh --block-seconds 5 sdr.mkv` on a fresh copy → `/tmp/st.log` shows at least one flush per block encode. Without `strace`, say so in the task report; do not install it.
+- [x] **Step 5: Run** both test files → all PASS, `t_sdr_baseline` unchanged (the bytes written do not change, only when they reach the disk).
+- [x] **Step 6: README**: the mkv-shrink row says interrupted work survives a power cut, and a done file's leftover block folder is removed on the next run.
+- [x] **Step 7: Commit** `fix(mkv-shrink): flush block work before trusting it, clean orphan chunk folders`
 
 ### Task 7: Calibrate on a real film (manual, with the user)
 

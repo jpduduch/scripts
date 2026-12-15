@@ -72,6 +72,58 @@ t_no_space() {
     assert_contains "$LOG" "failed 2" "no space: the run went on to the second file"
 }
 
+vstream() { ffprobe -v error -select_streams v:0 -show_streams -of json -- "$1" | jq -c '.streams[0]'; }
+
+t_hdr10() {
+    fixture hdr10
+    shrink --hdr --block-seconds 5 "$W/hdr10.mkv"
+    assert_eq 0 "$RC" "hdr10: exit 0"
+    local v
+    v=$(vstream "$W/hdr10.mkv")
+    assert_eq hevc "$(jq -r .codec_name <<<"$v")" "hdr10: HEVC"
+    assert_eq smpte2084 "$(jq -r .color_transfer <<<"$v")" "hdr10: PQ transfer"
+    assert_eq bt2020 "$(jq -r .color_primaries <<<"$v")" "hdr10: BT.2020 primaries"
+    assert_near 1000 "$(jq -r '.side_data_list[]? | select(.side_data_type == "Mastering display metadata") | .max_luminance | split("/") | map(tonumber) | .[0] / .[1]' <<<"$v")" 0.001 "hdr10: mastering max luminance 1000"
+    assert_eq 1000 "$(jq -r '.side_data_list[]? | select(.side_data_type == "Content light level metadata") | .max_content' <<<"$v")" "hdr10: MaxCLL 1000"
+    assert_contains "$(tag_of "$W/hdr10.mkv")" "HDR10" "hdr10: tag says HDR10"
+    assert_eq 1 "$(ffprobe -v error -select_streams a -show_entries stream=index -of csv=p=0 "$W/hdr10.mkv" | wc -l)" "hdr10: audio kept"
+}
+
+t_hdr10_nomaster() {
+    fixture hdr10-nomaster
+    shrink --hdr --block-seconds 5 "$W/hdr10-nomaster.mkv"
+    assert_eq 0 "$RC" "nomaster: exit 0"
+    local v
+    v=$(vstream "$W/hdr10-nomaster.mkv")
+    assert_eq smpte2084 "$(jq -r .color_transfer <<<"$v")" "nomaster: PQ transfer"
+    assert_eq "" "$(jq -r '.side_data_list[]? | select(.side_data_type == "Mastering display metadata") | .side_data_type' <<<"$v")" "nomaster: no mastering data made up"
+}
+
+t_hdr_without_flag() {
+    fixture hdr10 hdr-ffv1
+    local a b
+    a=$(md5sum <"$W/hdr10.mkv") b=$(md5sum <"$W/hdr-ffv1.mkv")
+    shrink --block-seconds 5 "$W/hdr10.mkv" "$W/hdr-ffv1.mkv"
+    assert_eq 0 "$RC" "no --hdr: exit 0"
+    assert_eq 2 "$(grep -c 'skip: HDR video' "$W/log")" "no --hdr: both skipped as HDR"
+    assert_eq "$a" "$(md5sum <"$W/hdr10.mkv")" "no --hdr: hevc untouched"
+    assert_eq "$b" "$(md5sum <"$W/hdr-ffv1.mkv")" "no --hdr: ffv1 untouched"
+}
+
+t_hdr_ffv1() {
+    fixture hdr-ffv1
+    shrink --hdr --block-seconds 5 --min-saving 0 "$W/hdr-ffv1.mkv"
+    assert_eq 0 "$RC" "ffv1 --hdr: exit 0"
+    assert_eq hevc "$(jq -r .codec_name <<<"$(vstream "$W/hdr-ffv1.mkv")")" "ffv1 --hdr: encoded"
+}
+
+t_drop_dynamic_needs_hdr() {
+    fixture sdr
+    shrink --drop-dynamic -n "$W/sdr.mkv"
+    assert_fail "--drop-dynamic alone: fails" test "$RC" -eq 0
+    assert_contains "$LOG" "--drop-dynamic needs --hdr" "--drop-dynamic alone: said why"
+}
+
 TESTS=("$@")
 [ ${#TESTS[@]} -gt 0 ] || mapfile -t TESTS < <(declare -F | awk '$3 ~ /^t_/ && $3 != "t_done" { print $3 }')
 for t in "${TESTS[@]}"; do

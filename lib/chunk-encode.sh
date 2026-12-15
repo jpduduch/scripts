@@ -207,7 +207,8 @@ ce_encode() {
         -c:v "$CE_ENC_CODEC" "${CE_ENC_OPTS[@]}" $(ce_quality_args "$2") \
         -bsf:v dump_extra -f matroska "$enc.tmp" || { rm -f -- "$enc.tmp"; return 1; }
     local frames
-    frames=$(ffprobe -v error -count_packets -select_streams v:0 -show_entries stream=nb_read_packets -of csv=p=0 "$enc.tmp")
+    frames=$(ffprobe -v error -count_packets -select_streams v:0 -show_entries stream=nb_read_packets -of json -- "$enc.tmp" | jq -r ".streams[0].nb_read_packets")
+    # (JSON: with HDR side data on the stream, csv would add fields.)
     if [ "$frames" != "$CE_LEN" ]; then
         log "      the encode has $frames frames, the block $CE_LEN"
         rm -f -- "$enc.tmp"; return 1

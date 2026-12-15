@@ -78,6 +78,8 @@ PRESET=slow
 PRESET_SET=no
 RECURSIVE=no
 DRY_RUN=no
+HDR=no                 # --hdr: HDR10 files are encoded (as HDR10)
+DROP_DYNAMIC=no        # --drop-dynamic: Dolby Vision / HDR10+ lose that layer
 TMP_SUFFIX=.shrink-tmp.mkv
 DURATION_TOLERANCE=2
 MAX_AV_SKEW=5          # seconds; see av_skew
@@ -140,12 +142,25 @@ again before the join. Short of it, the file is counted as failed and left
 untouched, and the run goes on. MKV_SHRINK_SPACE_MARGIN=BYTES changes the
 2 GiB.
 
+HDR:
+  --hdr              also encode HDR10 video (PQ; 4K UHD remuxes included,
+                     HEVC ones too), measured on a PU21 scale (light as the
+                     eye sees steps in it) and banding on the PQ curve; the
+                     HDR10 metadata (BT.2020, PQ, mastering display, MaxCLL)
+                     is written in the encode and on the track. Needs
+                     mkvpropedit (mkvtoolnix). Without --hdr every HDR file
+                     is skipped. HLG and HDR in AV1 are always skipped.
+  --drop-dynamic     with --hdr: Dolby Vision and HDR10+ files are encoded
+                     from their HDR10 base, and the dynamic metadata (DV
+                     RPU, HDR10+) is dropped; without it they are skipped.
+                     DV with no HDR10 base (profile 5, 8.4) is skipped.
+
 Other:
   -r, --recursive    also go into subfolders
   -n, --dry-run      show the blocks each file would get, change nothing
   -h, --help         this text
 
-Skipped always: files tagged as done, and video already HEVC/AV1.
+Skipped always: files tagged as done, and SDR video already HEVC/AV1.
 HELP
 }
 
@@ -166,6 +181,8 @@ while [ $# -gt 0 ]; do
             esac
             shift ;;
         --x265) ENCODER=x265 ;;
+        --hdr) HDR=yes ;;
+        --drop-dynamic) DROP_DYNAMIC=yes ;;
         -r|--recursive) RECURSIVE=yes ;;
         -n|--dry-run) DRY_RUN=yes ;;
         -h|--help) usage; exit 0 ;;
@@ -182,6 +199,7 @@ for v in "$MAX_LOSS" "$MAX_LOW_LOSS" "$CAMBI_MAX" "$MIN_SAVING"; do is_num "$v" 
 [[ $MEASURE_EVERY =~ ^[1-9][0-9]*$ ]] || die "--measure-every wants a whole number"
 [ -z "$FIXED_Q" ] || [[ $FIXED_Q =~ ^[0-9]+$ && $FIXED_Q -le 51 ]] || die "--crf wants 0-51"
 [ -z "$KBPS" ] || [[ $KBPS =~ ^[1-9][0-9]*$ ]] || die "--kbps wants a whole number, e.g. 8000"
+[ "$DROP_DYNAMIC" = no ] || [ "$HDR" = yes ] || die "--drop-dynamic needs --hdr"
 [[ $SPACE_MARGIN =~ ^[0-9]+$ ]] || die "MKV_SHRINK_SPACE_MARGIN wants a number of bytes"
 [[ " ${X265_PRESETS[*]} " == *" $PRESET "* ]] || die "unknown x265 preset: $PRESET"
 [ "$ENCODER" = x265 ] || [ "$PRESET_SET" = no ] || die "--preset is for x265 (--x265); NVENC has fixed settings"
@@ -199,6 +217,15 @@ else
 fi
 if [ "$MODE" = analysis ] && [[ $(ffmpeg -hide_banner -filters 2>/dev/null) != *libvmaf* ]]; then
     die "this ffmpeg has no libvmaf, needed for the analysis; --crf or --kbps skip it"
+fi
+
+# shellcheck source=lib/hdr.sh
+. "$SCRIPT_DIR/lib/hdr.sh"
+if [ "$HDR" = yes ]; then
+    command -v mkvpropedit >/dev/null || die "--hdr needs mkvpropedit to write the HDR metadata (sudo dnf install mkvtoolnix)"
+    if [ "$MODE" = analysis ] && ! hdr_cambi_supported; then
+        die "--hdr needs a libvmaf whose CAMBI takes eotf=pq (libvmaf 3.0+) to measure HDR banding"
+    fi
 fi
 
 # Hours of work; GNOME would suspend an idle machine meanwhile.
@@ -281,12 +308,13 @@ NVENC_OPTS=(-preset p7 -tune hq -rc vbr -multipass fullres -spatial-aq 1
 X265_OPTS=(-preset "$PRESET" -pix_fmt yuv420p10le -x265-params "log-level=error:no-sao=1:deblock=-1,-1:aq-mode=3")
 
 if [ "$ENCODER" = nvenc ]; then
-    CE_ENC_CODEC=hevc_nvenc CE_ENC_OPTS=("${NVENC_OPTS[@]}") CE_QNAME=CQ ENC_TITLE="NVENC (GPU)"
+    CE_ENC_CODEC=hevc_nvenc CE_ENC_OPTS=("${NVENC_OPTS[@]}") CE_QNAME=CQ BASE_TITLE="NVENC (GPU)"
     Q_MIN=10 Q_MAX=32 Q_START=20
 else
-    CE_ENC_CODEC=libx265 CE_ENC_OPTS=("${X265_OPTS[@]}") CE_QNAME=CRF ENC_TITLE="x265 $PRESET"
+    CE_ENC_CODEC=libx265 CE_ENC_OPTS=("${X265_OPTS[@]}") CE_QNAME=CRF BASE_TITLE="x265 $PRESET"
     Q_MIN=12 Q_MAX=30 Q_START=18
 fi
+ENC_TITLE=$BASE_TITLE
 # ce_quality_args Q: the constant-quality setting Q for the encoder in use.
 ce_quality_args() {
     if [ "$ENCODER" = nvenc ]; then printf '%s\n' -cq "$1" -b:v 0; else printf '%s\n' -crf "$1"; fi
@@ -297,9 +325,28 @@ CE_CAMBI_MARGIN=$CAMBI_MARGIN CE_MEASURE_EVERY=$MEASURE_EVERY
 # shellcheck source=lib/chunk-encode.sh
 . "$SCRIPT_DIR/lib/chunk-encode.sh"
 
-# Everything that changes the result; earlier block work is reused only if it
-# was made with the same.
-SETTINGS="v$TAG_VERSION $CE_ENC_CODEC ${CE_ENC_OPTS[*]} loss=$MAX_LOSS stretch=$MAX_LOW_LOSS cambi=$CAMBI_MAX+$CAMBI_MARGIN every=$MEASURE_EVERY block=$BLOCK_SECONDS q=$Q_MIN-$Q_MAX scdet=$CE_SCDET_THRESHOLD"
+# set_encoder KIND [DROPPED]: the encoder options, measuring and SETTINGS
+# for a file of KIND (sdr | hdr10; hdr10 needs STATIC_JSON). DROPPED names
+# the dynamic HDR metadata the encode leaves out, for the tag.
+set_encoder() {
+    if [ "$ENCODER" = nvenc ]; then CE_ENC_OPTS=("${NVENC_OPTS[@]}"); else CE_ENC_OPTS=("${X265_OPTS[@]}"); fi
+    CE_SCORE_PREP=format=yuv420p CE_CAMBI_EOTF="" ENC_TITLE=$BASE_TITLE
+    local hdr=""
+    if [ "$1" = hdr10 ]; then
+        if [ "$ENCODER" = nvenc ]; then
+            CE_ENC_OPTS+=("${HDR_NVENC_ARGS[@]}")
+        else
+            CE_ENC_OPTS[${#CE_ENC_OPTS[@]} - 1]+=":$(hdr_x265_params "$STATIC_JSON")"
+        fi
+        CE_SCORE_PREP=$(hdr_pu21_prep) CE_CAMBI_EOTF=pq
+        ENC_TITLE+=", HDR10${2:+, dropped $2}"
+        hdr=" hdr10 peak=$HDR_PEAK pu21 cambi=pq"
+    fi
+    # Everything that changes the result; earlier block work is reused only
+    # if it was made with the same.
+    SETTINGS="v$TAG_VERSION $CE_ENC_CODEC ${CE_ENC_OPTS[*]} loss=$MAX_LOSS stretch=$MAX_LOW_LOSS cambi=$CAMBI_MAX+$CAMBI_MARGIN every=$MEASURE_EVERY block=$BLOCK_SECONDS q=$Q_MIN-$Q_MAX scdet=$CE_SCDET_THRESHOLD$hdr"
+}
+set_encoder sdr
 
 # ------------------------------------------------------------------ analysis
 
@@ -364,7 +411,10 @@ analyse() {
 
 # ------------------------------------------------------------------ per file
 
-DONE=0 SKIPPED=0 FAILED=0 SAVED=0 VHEIGHT=0 TMP="" TAG="" EXPECT_FRAMES=""
+DONE=0 SKIPPED=0 FAILED=0 SAVED=0 VHEIGHT=0 TMP="" TAG="" EXPECT_FRAMES="" STATIC_JSON='{"master":null,"cll":null}'
+
+# skip MSG: logs why the file is left alone and counts it.
+skip() { log "  skip: $1"; SKIPPED=$((SKIPPED + 1)); }
 
 # process FILE INDEX TOTAL
 process() {
@@ -397,10 +447,42 @@ process() {
     [ -n "$vbps" ] || vbps=$(jq -r '.bit_rate // empty' <<<"$vjson")
     [[ $vbps =~ ^[0-9]+$ ]] || vbps=""
 
-    case "$vcodec" in
-        hevc|av1) log "  skip: video is already $vcodec (not by this script)"; SKIPPED=$((SKIPPED + 1)); return ;;
-    esac
-    log "  video: $vcodec ${VHEIGHT}p${vbps:+, $(calc "int($vbps / 100000) / 10") Mb/s}, $(mmss "$dur")"
+    # HDR or not, looked at on every file: encoded as SDR, HDR would be
+    # measured wrong and lose its colour description.
+    local frames_json kind file_kind=sdr dropped="" compat
+    frames_json=$(hdr_probe_frames "$src" 2>/dev/null) || frames_json='{}'
+    kind=$(hdr_kind "$vjson" "$frames_json")
+    if [ "$kind" = sdr ]; then
+        case "$vcodec" in
+            hevc|av1) skip "video is already $vcodec (not by this script)"; return ;;
+        esac
+    elif [ "$HDR" = no ]; then
+        skip "HDR video ($kind); --hdr handles it"; return
+    elif [ "$vcodec" = av1 ]; then
+        skip "HDR video in AV1; not handled"; return
+    else
+        case $kind in
+            hlg) skip "HLG is not supported"; return ;;
+            dolbyvision|hdr10plus)
+                if [ "$DROP_DYNAMIC" = no ]; then
+                    skip "$kind (Dolby Vision / HDR10+); --drop-dynamic keeps the HDR10 base"; return
+                fi
+                # Dolby Vision profiles 5 and 8.4 have no HDR10 picture underneath.
+                compat=$(jq -r '[.side_data_list[]? | select(.side_data_type == "DOVI configuration record")][0].dv_bl_signal_compatibility_id // empty' <<<"$vjson")
+                if [ "$(jq -r '.color_transfer // empty' <<<"$vjson")" != smpte2084 ] ||
+                    { [ "$kind" = dolbyvision ] && [ "$compat" != 1 ] && [ "$compat" != 6 ]; }; then
+                    skip "$kind with no HDR10 base layer"; return
+                fi
+                dropped=$kind ;;
+        esac
+        file_kind=hdr10
+        STATIC_JSON=$(hdr_static "$vjson" "$frames_json")
+    fi
+    set_encoder "$file_kind" "$dropped"
+    log "  video: $vcodec ${VHEIGHT}p$([ "$file_kind" = sdr ] || echo " HDR10")${vbps:+, $(calc "int($vbps / 100000) / 10") Mb/s}, $(mmss "$dur")"
+
+    [ -z "$dropped" ] || log "  dropping the $dropped dynamic metadata; the HDR10 base is encoded"
+    [ "$file_kind" = sdr ] || log "  HDR10 metadata: mastering $(jq -c '.master // "none"' <<<"$STATIC_JSON"), light level $(jq -c '.cll // "none"' <<<"$STATIC_JSON")"
 
     # Room for the work before any of it starts: block encodes and the joined
     # file (block work already done counts as made), or the one encode.
@@ -458,6 +540,17 @@ process() {
         mkvpropedit --quiet --add-track-statistics-tags "$TMP" >/dev/null 2>&1 ||
             log "  note: mkvpropedit could not refresh the track statistics (harmless)"
     fi
+    # The HDR10 colour description and metadata on the track, where players
+    # look first (the encoder writes them in the stream too, where it can).
+    if [ "$file_kind" = hdr10 ]; then
+        local -a hdr_args
+        mapfile -t hdr_args < <(hdr_mkvpropedit_args "$STATIC_JSON")
+        if ! quiet mkvpropedit "$TMP" "${hdr_args[@]}"; then
+            rm -f -- "$TMP"; CURRENT_TMP=""
+            log "  FAILED: mkvpropedit could not write the HDR metadata; original kept${MODE/analysis/; a rerun resumes the block work}"
+            FAILED=$((FAILED + 1)); return
+        fi
+    fi
 
     # Check the encode before it replaces anything.
     log "  checking the result..."
@@ -480,9 +573,16 @@ process() {
             'BEGIN { d = a - b; if (d < 0) d = -d; exit !(a != "" && b != "" && d <= t) }' ||
             problem="duration ${d_out:-?}s, original ${dur:-?}s"
     fi
+    if [ -z "$problem" ] && [ "$file_kind" = hdr10 ]; then
+        jq -e --argjson s "$STATIC_JSON" '[.streams[] | select(.codec_type == "video")][0]
+            | .color_transfer == "smpte2084" and .color_primaries == "bt2020"
+              and ($s.master == null or any(.side_data_list[]?; .side_data_type == "Mastering display metadata"))
+              and (any(.side_data_list[]?; .side_data_type == "DOVI configuration record") | not)' <<<"$out" >/dev/null ||
+            problem="HDR metadata missing in the encode"
+    fi
     if [ -z "$problem" ] && [ -z "$(shrink_tag "$out")" ]; then problem="the MKV_SHRINK tag is missing"; fi
     if [ -z "$problem" ] && [ -n "$EXPECT_FRAMES" ]; then
-        frames=$(ffprobe -v error -count_packets -select_streams v:0 -show_entries stream=nb_read_packets -of csv=p=0 -- "$TMP")
+        frames=$(ffprobe -v error -count_packets -select_streams v:0 -show_entries stream=nb_read_packets -of json -- "$TMP" | jq -r ".streams[0].nb_read_packets")
         [ "$frames" = "$EXPECT_FRAMES" ] || problem="$frames frames, the original has $EXPECT_FRAMES"
     fi
     if [ -z "$problem" ]; then

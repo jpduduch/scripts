@@ -413,7 +413,7 @@ encode_blocks() {
     log "Chosen CQ per block: ${Q[*]} ($(human "$total") of video). Joining..."
 
     ce_join "$part" || { rm -f -- "$part"; die "Joining the blocks failed."; }
-    k=$(ffprobe -v error -count_packets -select_streams v:0 -show_entries stream=nb_read_packets -of csv=p=0 -- "$part")
+    k=$(ffprobe -v error -count_packets -select_streams v:0 -show_entries stream=nb_read_packets -of json -- "$part" | jq -r ".streams[0].nb_read_packets")
     [[ $k == "$(ce_frame_count)" ]] ||
         die "The joined video has $k frames, the original $(ce_frame_count). Kept for inspection: $part"
     size=$(stat -c %s -- "$part")

@@ -125,7 +125,7 @@ cd ../.. && ./bootstrap.sh          # then re-test before committing
 | --- | --- |
 | Done | Every command in the table above works on its listed platforms. `url-to-md.sh` and `md-to-epub.sh` open their output folder on macOS and Linux (2026-12-09). |
 | Waiting | `dvd-to-mkv.sh`: the OCR step is not tested yet. |
-| Not started | `mkv-shrink.sh`: `--hdr` mode (HDR10), a free-space check before each file, and 1-minute blocks. Live plan: `docs/superpowers/plans/2026-12-15-mkv-shrink-hdr.md`, to be run on the Linux PC with the NVIDIA GPU. Until it is implemented, this README describes the code as it is; where the two disagree about what exists, this README wins. |
+| Not started | `mkv-shrink.sh`: `--hdr` mode (HDR10), a free-space check before each file, 1-minute blocks, and block work that survives a power cut. Live plan: `docs/superpowers/plans/2026-12-15-mkv-shrink-hdr.md`, to be run on the Linux PC with the NVIDIA GPU. Until it is implemented, this README describes the code as it is; where the two disagree about what exists, this README wins. |
 
 ### Files not covered above
 

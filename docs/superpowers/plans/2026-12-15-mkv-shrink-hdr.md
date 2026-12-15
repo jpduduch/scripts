@@ -6,7 +6,7 @@
 > MacBook that cannot run `mkv-shrink.sh` (no NVENC, Linux-only tools such as
 > `df --output`, `stat -c`, `nproc`). Nothing here has been run yet.
 
-**Goal:** Let `mkv-shrink.sh` shrink HDR10 video (4K UHD remuxes included) under the same measured-quality logic it uses for SDR, refuse to start a file when the disk cannot hold the work, and default to ~1-minute blocks.
+**Goal:** Let `mkv-shrink.sh` shrink HDR10 video (4K UHD remuxes included) under the same measured-quality logic it uses for SDR, refuse to start a file when the disk cannot hold the work, default to ~1-minute blocks, and keep its block work safe across a power cut.
 
 **Architecture:** HDR handling lives in a new sourced library `lib/hdr.sh` (detection, static metadata, encoder and mkvpropedit arguments, the PU21 measuring filter). `lib/chunk-encode.sh` gains two caller-set knobs for scoring (a prep filter and a separate PQ-aware CAMBI pass) whose defaults reproduce today's commands exactly, so `bd-encode.sh` and SDR files are unaffected. `mkv-shrink.sh` wires it together per file and checks the HDR metadata in the result before replacing the original.
 
@@ -27,9 +27,11 @@
 | D7 | Dolby Vision and HDR10+ are skipped unless `--drop-dynamic` (needs `--hdr`): then the HDR10 base layer is encoded and the dynamic metadata is dropped, said in the log and the tag. Re-injecting RPU/HDR10+ is a later plan. |
 | D8 | HDR measuring: both sides go through PQ → linear nits (clamped to 0.005–`HDR_PEAK`) → **PU21** (`banding_glare` parameters) → 10-bit full-scale code `round(1023 × PU21(L) / PU21(HDR_PEAK))`, chroma set to 512, then libvmaf. `HDR_PEAK` = 1000 nits, a constant. |
 | D9 | HDR banding: CAMBI runs in a second libvmaf on the untouched 10-bit PQ frames with CAMBI's PQ EOTF option (name confirmed in Task 1). If this ffmpeg's libvmaf has no such option, `--hdr` refuses to start. |
-| D10 | HDR quality limits start equal to the SDR defaults; Task 6 (manual, on a real film and an HDR TV) decides whether `--hdr` needs its own defaults. |
+| D10 | HDR quality limits start equal to the SDR defaults; Task 7 (manual, on a real film and an HDR TV) decides whether `--hdr` needs its own defaults. |
 | D11 | HDR10 static metadata (primaries BT.2020, PQ, matrix BT.2020nc, limited range, mastering display, MaxCLL/MaxFALL) is written by the encoder where it can (x265 `hdr10` params; NVENC colour VUI) **and** on the Matroska track with `mkvpropedit`, which becomes required for `--hdr`. A source without mastering/CLL data is still processed; only what exists is written. |
 | D12 | The result check gains, for HDR: PQ transfer + BT.2020 primaries on the output stream, and mastering display data present when the source had it. |
+| D13 | A file that already carries the `MKV_SHRINK` tag but still has a `.NAME.chunks/` folder (power lost between the final `mv` and the cleanup) gets that folder removed when it is skipped; `-n` only says it would. |
+| D14 | Every file in the chunk folder that a resume trusts (`frames`, `cuts`, `plan`, `b<I>.self.json`, `b<I>.q<Q>.mkc`, `b<I>.q<Q>.res`, `b<I>.done`) is written to a `.tmp` name, flushed to disk with `sync -- FILE`, then renamed. Today `.res` and `.done` are written in place, and nothing is flushed, so after a power cut a renamed block could hold lost data: the final check would then fail and throw away the file's whole block work, or a failing join would fail again on every rerun. |
 
 ## Global Constraints
 
@@ -54,7 +56,7 @@
 | File | Change | Responsibility |
 | --- | --- | --- |
 | `mkv-shrink.sh` | Modify | Options `--hdr`, `--drop-dynamic`; default blocks 60 s; disk guard; per-file encoder settings; HDR skip rules, metadata write, result check, tag |
-| `lib/chunk-encode.sh` | Modify | `ce_dir_for`; scoring knobs `CE_SCORE_PREP`, `CE_CAMBI_EOTF` (defaults = today) |
+| `lib/chunk-encode.sh` | Modify | `ce_dir_for`; scoring knobs `CE_SCORE_PREP`, `CE_CAMBI_EOTF` (defaults = today); `ce_commit` (flush, then rename) for every work file |
 | `lib/hdr.sh` | Create | Pure HDR helpers (detection, metadata, arguments, PU21 filter) |
 | `lib/tests/assert.sh` | Create | Minimal assertion helpers |
 | `lib/tests/fixtures.sh` | Create | Builds the synthetic test videos |
@@ -200,11 +202,30 @@ Before using the `p` values, check them against `pu21_encoder` in https://github
   - `t_sdr_baseline` stays.
 - [ ] **Step 2: Run** → the new tests FAIL.
 - [ ] **Step 3: Implement** per the interfaces; update `--help` (`--hdr`, `--drop-dynamic`, the HDR skip rules, mkvpropedit needed for `--hdr`) and the README row (HDR10 support, the skip rules, Needs column `mkvtoolnix` required with `--hdr`).
-- [ ] **Step 4: README beyond the row**: status snapshot says `--hdr` is done but **not calibrated** (Task 6 pending) and this plan stays the live plan until then; Known gotchas get: HDR limits are on a PU21 scale, not comparable with SDR VMAF numbers; DV/HDR10+ are dropped only with `--drop-dynamic`; `.chunks` folders made with 3-minute blocks are rebuilt, not resumed (the settings key changed). Glossary gets PQ, HDR10, HDR10+, DV, PU21, CAMBI, MaxCLL/MaxFALL.
+- [ ] **Step 4: README beyond the row**: status snapshot says `--hdr` is done but **not calibrated** (Task 7 pending) and this plan stays the live plan until then; Known gotchas get: HDR limits are on a PU21 scale, not comparable with SDR VMAF numbers; DV/HDR10+ are dropped only with `--drop-dynamic`; `.chunks` folders made with 3-minute blocks are rebuilt, not resumed (the settings key changed). Glossary gets PQ, HDR10, HDR10+, DV, PU21, CAMBI, MaxCLL/MaxFALL.
 - [ ] **Step 5: Run** both test files → all PASS.
 - [ ] **Step 6: Commit** `feat(mkv-shrink): --hdr mode for HDR10, --drop-dynamic`
 
-### Task 6: Calibrate on a real film (manual, with the user)
+### Task 6: Survive power loss: flushed block work, orphan chunk folders
+
+**Files:**
+- Modify: `lib/chunk-encode.sh` (`ce_scan`, `ce_plan`, `ce_score`, `ce_encode`, `ce_try`, `ce_search`), `mkv-shrink.sh` (`process`, the done-tag skip), `README.md`, `lib/tests/test-mkv-shrink.sh`
+
+**Interfaces:**
+- Consumes: `ce_dir_for SRC [PARENT]` (Task 2).
+- Produces (`lib/chunk-encode.sh`): `ce_commit TMP FINAL` → `sync -- TMP && mv -- TMP FINAL`; returns non-zero (and leaves FINAL untouched) if either fails. Every write listed in D14 goes through it; `.res` and `.done` are first written to `.tmp` names.
+
+- [ ] **Step 1: Write the failing tests**
+  - `t_orphan_chunks`: shrink `sdr.mkv` (`--block-seconds 5`); then `mkdir .sdr.chunks && touch .sdr.chunks/b0.q20.mkc`; run again → exit 0, log contains `skip: done already` and `removing leftover block work`, `.sdr.chunks` gone. Same setup with `-n` → folder still there, log contains `would remove leftover block work`.
+  - `t_resume`: start `mkv-shrink.sh --block-seconds 5 sdr.mkv` in the background; once `.sdr.chunks/b0.done` exists, send it SIGINT and wait; assert the original md5 is unchanged and `.sdr.chunks/b0.done` is still there; run again to the end → log contains `resuming earlier work`, and the tag's CQ list equals `SDR_BASELINE_QS`. (Resume had no test before; this pins it.)
+- [ ] **Step 2: Run** → `t_orphan_chunks` FAILS (folder left behind); `t_resume` should already PASS (it guards the refactor in Step 3).
+- [ ] **Step 3: Implement** D13 in the done-tag skip of `process` (`rm -rf` the folder from `ce_dir_for`, only when it exists, only without `-n`), and D14 with `ce_commit`.
+- [ ] **Step 4: Check the flushes happen**, if `strace` is installed: `strace -f -e trace=fsync,fdatasync,syncfs -o /tmp/st.log mkv-shrink.sh --block-seconds 5 sdr.mkv` on a fresh copy → `/tmp/st.log` shows at least one flush per block encode. Without `strace`, say so in the task report; do not install it.
+- [ ] **Step 5: Run** both test files → all PASS, `t_sdr_baseline` unchanged (the bytes written do not change, only when they reach the disk).
+- [ ] **Step 6: README**: the mkv-shrink row says interrupted work survives a power cut, and a done file's leftover block folder is removed on the next run.
+- [ ] **Step 7: Commit** `fix(mkv-shrink): flush block work before trusting it, clean orphan chunk folders`
+
+### Task 7: Calibrate on a real film (manual, with the user)
 
 Not for a subagent: needs a person watching an HDR TV.
 

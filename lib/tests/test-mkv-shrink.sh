@@ -201,6 +201,62 @@ t_resume() {
     assert_eq "$SDR_BASELINE_QS" "$(qs_of "$W/sdr.mkv")" "resume: same CQs as one run"
 }
 
+t_failed_check_keeps_blocks() {
+    fixture sdr
+    local before
+    before=$(md5sum <"$W/sdr.mkv")
+    MKV_SHRINK_DURATION_TOLERANCE=-1 shrink --block-seconds 5 "$W/sdr.mkv"
+    assert_fail "failed check: run fails" test "$RC" -eq 0
+    assert_contains "$LOG" "FAILED check: duration" "failed check: says why"
+    assert_contains "$LOG" "the block work is kept" "failed check: says the work is kept"
+    assert_eq "$before" "$(md5sum <"$W/sdr.mkv")" "failed check: original untouched"
+    assert_ok "failed check: block work kept" test -e "$W/.sdr.chunks/b0.done"
+    shrink --block-seconds 5 "$W/sdr.mkv"
+    assert_eq 0 "$RC" "failed check: rerun exit 0"
+    assert_contains "$LOG" "resuming earlier work" "failed check: rerun resumes"
+    assert_fail "failed check: rerun encodes no block" grep -q "VMAF loss" "$W/log"
+    assert_eq "$SDR_BASELINE_QS" "$(qs_of "$W/sdr.mkv")" "failed check: same CQs"
+    assert_fail "failed check: folder gone after success" test -e "$W/.sdr.chunks"
+}
+
+# only_verdict DIR: the work folder holds the key and the verdict, nothing else.
+only_verdict() { [ "$(ls -A -- "$1" | tr '\n' ' ')" = "key verdict " ]; }
+
+t_verdict_saving() {
+    fixture sdr
+    # ffmpeg writes no bitrate; without one the saving is never checked.
+    mkvpropedit --quiet --add-track-statistics-tags "$W/sdr.mkv"
+    shrink --block-seconds 5 --min-saving 100 "$W/sdr.mkv"
+    assert_eq 0 "$RC" "saving verdict: exit 0"
+    assert_contains "$LOG" "skip: the video would come to" "saving verdict: skipped"
+    assert_ok "saving verdict: only key and verdict kept" only_verdict "$W/.sdr.chunks"
+    shrink --block-seconds 5 --min-saving 100 "$W/sdr.mkv"
+    assert_contains "$LOG" "found by an earlier run" "saving verdict: rerun uses it"
+    assert_fail "saving verdict: rerun scores nothing" grep -q "VMAF loss" "$W/log"
+    assert_contains "$LOG" "skipped 1" "saving verdict: counted as skipped"
+    shrink -n --block-seconds 5 --min-saving 100 "$W/sdr.mkv"
+    assert_contains "$LOG" "would encode 0, skip 1" "saving verdict -n: skip"
+    shrink --block-seconds 5 "$W/sdr.mkv"
+    assert_eq 0 "$RC" "saving verdict: lower bar exit 0"
+    assert_contains "$LOG" "encoded 1" "saving verdict: lower bar encodes it"
+    assert_eq "$SDR_BASELINE_QS" "$(qs_of "$W/sdr.mkv")" "saving verdict: same CQs"
+}
+
+t_verdict_limits() {
+    fixture sdr
+    shrink --block-seconds 5 --max-loss 0.0001 "$W/sdr.mkv"
+    assert_eq 0 "$RC" "limits verdict: exit 0"
+    assert_contains "$LOG" "fails the limits even at CQ" "limits verdict: skipped"
+    assert_ok "limits verdict: only key and verdict kept" only_verdict "$W/.sdr.chunks"
+    shrink --block-seconds 5 --max-loss 0.0001 "$W/sdr.mkv"
+    assert_contains "$LOG" "found by an earlier run" "limits verdict: rerun uses it"
+    assert_fail "limits verdict: rerun scores nothing" grep -q "VMAF loss" "$W/log"
+    shrink --block-seconds 5 "$W/sdr.mkv"
+    assert_eq 0 "$RC" "limits verdict: other settings exit 0"
+    assert_contains "$LOG" "encoded 1" "limits verdict: other settings analyse again"
+    assert_eq "$SDR_BASELINE_QS" "$(qs_of "$W/sdr.mkv")" "limits verdict: same CQs"
+}
+
 TESTS=("$@")
 [ ${#TESTS[@]} -gt 0 ] || mapfile -t TESTS < <(declare -F | awk '$3 ~ /^t_/ && $3 != "t_done" { print $3 }')
 for t in "${TESTS[@]}"; do

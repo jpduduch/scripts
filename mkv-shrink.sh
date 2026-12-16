@@ -81,7 +81,7 @@ DRY_RUN=no
 HDR=no                 # --hdr: HDR10 files are encoded (as HDR10)
 DROP_DYNAMIC=no        # --drop-dynamic: Dolby Vision / HDR10+ lose that layer
 TMP_SUFFIX=.shrink-tmp.mkv
-DURATION_TOLERANCE=2
+DURATION_TOLERANCE=${MKV_SHRINK_DURATION_TOLERANCE:-2}   # seconds; the tests set it negative to fail the check
 MAX_AV_SKEW=5          # seconds; see av_skew
 TAG_VERSION=2
 THREADS=$(nproc 2>/dev/null || echo 4)
@@ -106,7 +106,9 @@ Only the video changes: every other track is copied as it is
 The video is split at shot changes into blocks of ~$BLOCK_SECONDS s; each block
 is encoded and compared, whole, with the original, and the smallest encode
 that passes the limits below is kept. Files done are tagged and skipped on
-the next run; an interrupted file resumes at its block. Made to run
+the next run; an interrupted file resumes at its block, and a file the
+analysis leaves alone is remembered (.NAME.chunks/verdict), so later runs with
+the same settings skip it at once. Made to run
 unattended: roughly an hour a 24-minute 1080p episode, most of it measuring.
 
 Quality limits:
@@ -352,11 +354,46 @@ set_encoder sdr
 
 mmss() { awk -v t="$1" 'BEGIN { printf "%d:%02d", int(t / 60), int(t) % 60 }'; }
 
+# saving_ok BYTES VBPS DURATION: a video of BYTES saves MIN_SAVING % or more.
+# Always when the source's bitrate is unknown.
+saving_ok() {
+    [ -z "$2" ] || awk -v t="$1" -v b="$2" -v d="$3" -v m="$MIN_SAVING" \
+        'BEGIN { exit !(t <= b * d / 8 * (1 - m / 100)) }'
+}
+saving_msg() { echo "the video would come to $(human "$1"), under $MIN_SAVING% less than now; the original stays"; }
+
+# verdict KIND DATA MSG: the analysis leaves the file alone. The verdict is
+# the same on every run with these settings, so it is kept in the work folder
+# (only the key and the verdict, a few bytes): a rerun skips the file at once
+# instead of analysing it again. KIND is limits or saving (DATA: the video's
+# bytes, checked again, since MIN_SAVING is not in the settings).
+verdict() {
+    log "  skip: $3"
+    find "$CE_DIR" -mindepth 1 ! -name key -delete
+    printf '%s %s\n%s\n' "$1" "$2" "$3" >"$CE_DIR/verdict.tmp" && ce_commit "$CE_DIR/verdict.tmp" "$CE_DIR/verdict"
+    CE_DIR=""
+}
+
 # analyse SRC VBPS DURATION: block by block, into TMP. Returns 0 with the
-# encode in TMP, 2 when the file is to be left alone (said why), 1 on failure.
+# encode in TMP, 2 after a dry run's block list, 3 when the file is to be left
+# alone (said why), 1 on failure.
 analyse() {
     local src=$1 vbps=$2 dur=$3 n i q prev=$Q_START total=0 qs=""
     ce_open "$src" "$SETTINGS" || { log "  cannot make the work folder beside the file"; return 1; }
+    if [ -s "$CE_DIR/verdict" ]; then
+        local kind data
+        read -r kind data <"$CE_DIR/verdict"
+        if [ "$kind" = limits ] || { [ "$kind" = saving ] && ! saving_ok "$data" "$vbps" "$dur"; }; then
+            local msg
+            msg=$(sed -n 2p -- "$CE_DIR/verdict")
+            [ "$kind" = limits ] || msg=$(saving_msg "$data")
+            log "  skip: $msg (found by an earlier run with these settings; remove $CE_DIR to analyse it again)"
+            CE_DIR=""; return 3
+        fi
+        # A lower --min-saving than when it was skipped: analyse it again.
+        ce_close
+        ce_open "$src" "$SETTINGS" || { log "  cannot make the work folder beside the file"; return 1; }
+    fi
     [ "$CE_RESUMED" = no ] || log "  resuming earlier work"
     log "  finding shot changes..."
     ce_scan || { log "  the scan failed"; return 1; }
@@ -382,18 +419,17 @@ analyse() {
             q=$(ce_chosen "$i")
         fi
         if [ "$q" = none ]; then
-            log "  skip: block $((i + 1)) fails the limits even at $CE_QNAME $Q_MIN; the original stays"
-            ce_close; return 2
+            verdict limits - "block $((i + 1)) fails the limits even at $CE_QNAME $Q_MIN; the original stays"
+            return 3
         fi
         local bytes
         bytes=$(ce_result "$i" "$q" 6)
         log "    block $((i + 1))/$n -> $CE_QNAME $q, $(awk -v b="$bytes" -v s="$CE_SECS" 'BEGIN { printf "%.1f", b * 8 / s / 1e6 }') Mb/s"
         total=$((total + bytes)); qs+="${qs:+ }$q"; prev=$q
     done
-    if [ -n "$vbps" ] && ! awk -v t="$total" -v b="$vbps" -v d="$dur" -v m="$MIN_SAVING" \
-        'BEGIN { exit !(t <= b * d / 8 * (1 - m / 100)) }'; then
-        log "  skip: the video would come to $(human "$total"), under $MIN_SAVING% less than now; the original stays"
-        ce_close; return 2
+    if ! saving_ok "$total" "$vbps" "$dur"; then
+        verdict saving "$total" "$(saving_msg "$total")"
+        return 3
     fi
     # Room for the joined file: the chosen blocks plus every other stream.
     local src_size need
@@ -517,7 +553,8 @@ process() {
         analyse "$src" "$vbps" "$dur"
         case $? in
             0) ;;
-            2) [ "$DRY_RUN" = yes ] && DONE=$((DONE + 1)) || SKIPPED=$((SKIPPED + 1)); return ;;
+            2) DONE=$((DONE + 1)); return ;;
+            3) SKIPPED=$((SKIPPED + 1)); return ;;
             *) log "  FAILED: original kept; a rerun resumes the block work"; FAILED=$((FAILED + 1)); return ;;
         esac
     else
@@ -568,7 +605,7 @@ process() {
 
     # Check the encode before it replaces anything.
     log "  checking the result..."
-    local out problem="" t want got d_out out_size frames
+    local out problem="" t want got d_out out_size frames decode_ok=yes
     out=$(ffprobe -v error -show_streams -show_format -of json -- "$TMP") || problem="ffprobe cannot read the encode"
     if [ -z "$problem" ]; then
         [ "$(jq -r '[.streams[] | select(.codec_type == "video")][0].codec_name' <<<"$out")" = hevc ] ||
@@ -612,7 +649,8 @@ process() {
     fi
     if [ -z "$problem" ]; then
         # Every frame must decode: blocks are joined, and a bad join shows here.
-        quiet ffmpeg -nostdin -v error -xerror -i "$TMP" -map 0:v:0 -f null - || problem="the video does not decode cleanly"
+        quiet ffmpeg -nostdin -v error -xerror -i "$TMP" -map 0:v:0 -f null - ||
+            { problem="the video does not decode cleanly"; decode_ok=no; }
     fi
     out_size=$(stat -c %s -- "$TMP")
     if [ -z "$problem" ] && [ "$out_size" -ge "$src_size" ]; then
@@ -620,8 +658,18 @@ process() {
     fi
     if [ -n "$problem" ]; then
         rm -f -- "$TMP"; CURRENT_TMP=""
-        [ "$MODE" != analysis ] || ce_close
-        log "  FAILED check: $problem; encode deleted, original kept"
+        local kept=""
+        if [ "$MODE" = analysis ]; then
+            # The blocks passed their own scoring; what failed is the join or
+            # the mux, so a rerun after a fix only redoes those. Not when the
+            # video does not decode: a bad block would fail every rerun.
+            if [ "$decode_ok" = yes ]; then
+                kept="; the block work is kept ($(human "$(du -sb -- "$CE_DIR" | cut -f1)")), a rerun reuses it"
+            else
+                ce_close
+            fi
+        fi
+        log "  FAILED check: $problem; encode deleted, original kept$kept"
         FAILED=$((FAILED + 1)); return
     fi
 

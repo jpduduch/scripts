@@ -103,7 +103,8 @@ else
     assert_eq 240 "$(hdr_dv_count "$W/gen.bin")" "dv from hdr10+: one RPU a frame"
     assert_contains "$(dovi_tool info -s -i "$W/gen.bin")" "Profile: 8" "dv from hdr10+: profile 8"
     # Into the plain HDR10 fixture, with a named, default video track.
-    cp -- "$H10" "$W/in.mkv"
+    printf '1\n00:00:01,000 --> 00:00:03,000\nfirst\n\n2\n00:00:06,000 --> 00:00:08,000\nsecond\n' >"$W/sub.srt"
+    mkvmerge -q -o "$W/in.mkv" "$H10" --language 0:pt --track-name 0:Legendas "$W/sub.srt"
     mkvpropedit --quiet "$W/in.mkv" --edit track:v1 --set name=Feature --set flag-default=1 --set language=en
     assert_ok "inject both" hdr_dynamic_inject "$W/in.mkv" "$W/out.mkv" "$W/rpu.bin" "$W/hp.json"
     OUTV=$(ffprobe -v error -select_streams v:0 -show_streams -of json -- "$W/out.mkv" | jq -c '.streams[0]')
@@ -115,7 +116,12 @@ else
     assert_eq 240 "$(hdr_hdr10plus_count "$W/back.json")" "inject: hdr10+ read back, one a frame"
     assert_eq 24/1 "$(jq -r .r_frame_rate <<<"$OUTV")" "inject: frame rate kept"
     P=$(mkvmerge -J "$W/out.mkv")
-    assert_eq '["video","audio"]' "$(jq -c '[.tracks[].type]' <<<"$P")" "inject: tracks kept, video first"
+    assert_eq '["video","audio","subtitles"]' "$(jq -c '[.tracks[].type]' <<<"$P")" "inject: tracks kept, video first"
+    # The 2026-12-14 bug: audio and subtitles written apart from the video.
+    # Every one of their packets must come through as it was.
+    assert_eq "$(ffmpeg -nostdin -v error -i "$W/in.mkv" -map 0:a -map 0:s -c copy -f streamhash -hash md5 -)" \
+        "$(ffmpeg -nostdin -v error -i "$W/out.mkv" -map 0:a -map 0:s -c copy -f streamhash -hash md5 -)" "inject: audio and subtitles unchanged"
+    assert_eq "pt Legendas" "$(jq -r '.tracks[2].properties | "\(.language_ietf) \(.track_name)"' <<<"$P")" "inject: subtitle language and name kept"
     assert_eq "Feature en true" "$(jq -r '.tracks[0].properties | "\(.track_name) \(.language_ietf) \(.default_track)"' <<<"$P")" "inject: video track name, language, flag kept"
     assert_eq "$(mkvmerge -J "$W/in.mkv" | jq '.tracks[0].properties.default_duration')" "$(jq '.tracks[0].properties.default_duration' <<<"$P")" "inject: default duration kept"
     diff <(ffprobe -v error -select_streams v:0 -show_entries packet=pts -of csv=p=0 -- "$W/in.mkv") \

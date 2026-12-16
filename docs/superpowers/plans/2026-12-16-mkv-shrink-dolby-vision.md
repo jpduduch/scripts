@@ -1,8 +1,8 @@
 # mkv-shrink: keep Dolby Vision and HDR10+ — Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
-> **Status 2026-12-16: Task 1 (probe) under way.** `dovi_tool` 2.3.4 and
+> **Status 2026-12-16: Tasks 1–5 done; Task 6 (the user's check on the TV's own player) open.** `dovi_tool` 2.3.4 and
 > `hdr10plus_tool` 1.7.2 installed (built from their GitHub tags with cargo,
 > into `~/.cargo/bin`; neither is on crates.io), with the user's go.
 
@@ -40,40 +40,42 @@
 
 - [x] `dovi_tool` 2.3.4 and `hdr10plus_tool` 1.7.2 built from their GitHub tags (not on crates.io).
 - *Results on the 30-min cut (2026-12-16):* extract from stdin works, 14 s, 43157 RPUs (= frames), profile 8, CM v4.0, 317 shots, 6.9 MB. Encode's HEVC out 2 s, inject 7 s, timestamps 2 s, remux 21 s. `mkvmerge` writes the DOVI record itself (profile 8, level 6, compat 1, RPU + BL, no EL); all tracks, poster, chapters and tags kept; the RPU read back from the result is byte-identical to the source's; 43157 frames. Not carried: the track's HDR10 values and its default duration (V13), fixed with `mkvpropedit`.
-- [ ] On the 30-min cut: `ffmpeg -i CUT -map 0:v:0 -c copy -bsf:v hevc_mp4toannexb -f hevc - | dovi_tool extract-rpu - -o rpu.bin`; `dovi_tool info -s -i rpu.bin`: profile, frame count (expect 43157), whether stdin input works.
-- [ ] Inject into the finished HDR10 encode (`Filmes/teste/BR2049-30min.mkv`, same frames): extract its HEVC, `dovi_tool inject-rpu`, remux with `mkvmerge` using `mkvextract timestamps_v2` timestamps. Check ffprobe shows `DOVI configuration record` (profile 8, compat 1) and RPU side data on frames; `dovi_tool info` on the result counts 43157.
-- [ ] Note whether `mkvmerge` writes the DOVI record by itself from the RPUs (expected, mkvtoolnix ≥ 65), or it needs to be set.
-- [ ] That injected file is the real-film result for Task 6 (no 5.5 h re-encode: the blocks would be the same, V4).
+- [x] On the 30-min cut: `ffmpeg -i CUT -map 0:v:0 -c copy -bsf:v hevc_mp4toannexb -f hevc - | dovi_tool extract-rpu - -o rpu.bin`; `dovi_tool info -s -i rpu.bin`: profile, frame count (expect 43157), whether stdin input works.
+- [x] Inject into the finished HDR10 encode (`Filmes/teste/BR2049-30min.mkv`, same frames): extract its HEVC, `dovi_tool inject-rpu`, remux with `mkvmerge` using `mkvextract timestamps_v2` timestamps. Check ffprobe shows `DOVI configuration record` (profile 8, compat 1) and RPU side data on frames; `dovi_tool info` on the result counts 43157.
+- [x] Note whether `mkvmerge` writes the DOVI record by itself from the RPUs (expected, mkvtoolnix ≥ 65), or it needs to be set.
+- [x] That injected file is the real-film result for Task 6 (no 5.5 h re-encode: the blocks would be the same, V4).
 
 ### Task 2: Fixture
 
-- [ ] `fx_dv81 DIR`: the `hdr10` fixture plus an RPU made with `dovi_tool generate` (profile 8.1, one per frame, a few L1 shot values), injected and remuxed. Cached like the others.
-- [ ] `fx_dv81` that fails when `dovi_tool` is missing, and tests that need it are skipped with a note, not failed.
+- [x] `fx_dv81 DIR`: the `hdr10` fixture plus an RPU made with `dovi_tool generate` (profile 8.1, one per frame, a few L1 shot values), injected and remuxed. Cached like the others.
+- [x] `fx_dv81` that fails when `dovi_tool` is missing, and tests that need it are skipped with a note, not failed.
 
-- [ ] `fx_hdr10plus DIR`: the `hdr10` fixture encoded with x265 `--dhdr10-info` (a small HDR10+ JSON), cached; and `fx_dv_hdr10plus` with both.
+- [x] `fx_hdr10plus DIR`: the `hdr10` fixture encoded with x265 `--dhdr10-info` (a small HDR10+ JSON), cached; and `fx_dv_hdr10plus` with both.
 
 ### Task 3: `lib/hdr.sh` helpers (tests in `test-hdr.sh`)
 
-- [ ] `hdr_dv_info SRC`: profile, compatibility id (from the existing probe), and whether it can be kept (V1).
-- [ ] `hdr_dv_extract SRC OUT [CONVERT]` (with `-m 2` for profile 7), `hdr_dv_count RPU`, `hdr_dv_inject MKV RPU OUT` (extract, inject, remux keeping the rest, V6, V13).
-- [ ] `hdr_hdr10plus_extract SRC JSON`, its frame count, `hdr_dv_from_hdr10plus JSON STATIC OUT` (V11); the inject step takes an RPU, a JSON, or both.
+- [x] `hdr_dv_info SRC`: profile, compatibility id (from the existing probe), and whether it can be kept (V1).
+- [x] `hdr_dv_extract SRC OUT [CONVERT]` (with `-m 2` for profile 7), `hdr_dv_count RPU`, `hdr_dv_inject MKV RPU OUT` (extract, inject, remux keeping the rest, V6, V13).
+- [x] `hdr_hdr10plus_extract SRC JSON`, its frame count, `hdr_dv_from_hdr10plus JSON STATIC OUT` (V11); the inject step takes an RPU, a JSON, or both.
 
 ### Task 4: `mkv-shrink.sh` wiring
 
-- [ ] Skip table: DV 8.1/7 with `--hdr` and without `--drop-dynamic` → keep (needs `dovi_tool`, V3); HDR10+ without `--drop-dynamic` → skipped as today.
-- [ ] RPU extract into the chunk folder before the blocks (V5); fixed modes: beside the temp file.
-- [ ] After the join (analysis) or the encode (fixed): inject, replacing TMP (V6). Space: D4 need + 2 × video bytes.
-- [ ] Tag (V8), result check (V7), help text.
+- [x] Skip table: DV 8.1/7 with `--hdr` and without `--drop-dynamic` → keep (needs `dovi_tool`, V3); HDR10+ without `--drop-dynamic` → skipped as today.
+- [x] RPU extract into the chunk folder before the blocks (V5); fixed modes: beside the temp file.
+- [x] After the join (analysis) or the encode (fixed): inject, replacing TMP (V6). Space: D4 need + 2 × video bytes.
+- [x] Tag (V8), result check (V7), help text.
 
 ### Task 5: Tests (`test-mkv-shrink.sh`)
 
-- [ ] `t_dv_kept`: DOVI record profile 8 compat 1, RPU count = frames, HDR10 metadata, tag.
-- [ ] `t_dv_drop`: `--drop-dynamic` still gives plain HDR10 and no record.
-- [ ] `t_dv_no_tool`: PATH without `dovi_tool` → skipped with the message, original untouched.
-- [ ] `t_dv_resume_after_drop`: block work from a drop run interrupted, resumed as keep: no block encoded again (V4).
-- [ ] `t_hdr10plus_kept`: HDR10+ metadata in the result (frame count), a generated DV 8.1 record, tag `from HDR10+`.
-- [ ] `t_dv_and_hdr10plus`: both kept, nothing generated.
-- [ ] SDR baseline and HDR10 results unchanged.
+- [x] `t_dv_kept`: DOVI record profile 8 compat 1, RPU count = frames, HDR10 metadata, tag.
+- [x] `t_dv_drop`: `--drop-dynamic` still gives plain HDR10 and no record.
+- [x] `t_dv_no_tool`: PATH without `dovi_tool` → skipped with the message, original untouched.
+- [x] `t_dv_reuses_drop_work`: block work from a drop run (kept by a failed check), reused by a keep run: no block encoded again (V4).
+- [x] Also: `t_dv_fixed` (`--crf`), `t_dv_no_tool`; and in `test-hdr.sh` the inject keeps every audio and subtitle packet (streamhash) and track names/languages, the 2026-12-14 interleaving bug's area. On the real film the remux keeps audio and subtitles within 0.27 s of the video and byte-identical.
+- *Not covered:* profile 7 to 8.1 end to end (dovi_tool cannot generate a profile 7 fixture; the conversion is dovi_tool's mode 2, tested on 8.1 input only).
+- [x] `t_hdr10plus_kept`: HDR10+ metadata in the result (frame count), a generated DV 8.1 record, tag `from HDR10+`.
+- [x] `t_dv_and_hdr10plus`: both kept, nothing generated.
+- [x] SDR baseline and HDR10 results unchanged.
 
 ### Task 6: Real film, with the user
 

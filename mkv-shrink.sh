@@ -152,10 +152,17 @@ HDR:
                      is written in the encode and on the track. Needs
                      mkvpropedit (mkvtoolnix). Without --hdr every HDR file
                      is skipped. HLG and HDR in AV1 are always skipped.
-  --drop-dynamic     with --hdr: Dolby Vision and HDR10+ files are encoded
-                     from their HDR10 base, and the dynamic metadata (DV
-                     RPU, HDR10+) is dropped; without it they are skipped.
-                     DV with no HDR10 base (profile 5, 8.4) is skipped.
+                     Dolby Vision and HDR10+ are kept: their HDR10 base is
+                     encoded, and the dynamic metadata is put back in the
+                     new stream, frame for frame. Dolby Vision comes out as
+                     profile 8.1 (profile 7 is made 8.1: its enhancement
+                     layer is lost); an HDR10+ file also gets Dolby Vision
+                     8.1 made from its HDR10+. Needs dovi_tool (and
+                     hdr10plus_tool for HDR10+), github.com/quietvoid;
+                     without them such files are skipped. DV with no HDR10
+                     base (profile 5, 8.2, 8.4) is always skipped.
+  --drop-dynamic     with --hdr: drop the Dolby Vision and HDR10+ metadata
+                     instead, and encode plain HDR10.
 
 Other:
   -r, --recursive    also go into subfolders
@@ -240,7 +247,7 @@ LOGDIR=$(mktemp -d -t mkv-shrink.XXXXXX) || die "cannot make a temporary folder"
 CURRENT_TMP=""
 trap 'rm -rf -- "$LOGDIR"' EXIT
 on_interrupt() {
-    [ -n "$CURRENT_TMP" ] && rm -f -- "$CURRENT_TMP"
+    [ -n "$CURRENT_TMP" ] && rm -f -- "$CURRENT_TMP" "$CURRENT_TMP".*
     log "interrupted; the original is untouched, and a rerun resumes the block work"
     exit 130
 }
@@ -341,7 +348,7 @@ set_encoder() {
             CE_ENC_OPTS[${#CE_ENC_OPTS[@]} - 1]+=":$(hdr_x265_params "$STATIC_JSON")"
         fi
         CE_SCORE_PREP=$(hdr_pu21_prep) CE_CAMBI_EOTF=pq
-        ENC_TITLE+=", HDR10${2:+, dropped $2}"
+        ENC_TITLE+=", HDR10${2:+, dropped $2}${3:+, $3}"
         hdr=" hdr10 peak=$HDR_PEAK pu21 cambi=pq"
     fi
     # Everything that changes the result; earlier block work is reused only
@@ -353,6 +360,39 @@ set_encoder sdr
 # ------------------------------------------------------------------ analysis
 
 mmss() { awk -v t="$1" 'BEGIN { printf "%d:%02d", int(t / 60), int(t) % 60 }'; }
+
+# dyn_prepare SRC DIR FRAMES: the dynamic metadata to keep (KEEP_DV,
+# KEEP_HP), taken from SRC into DIR once (a resume reuses it), and checked to
+# cover FRAMES frames: it is matched to the encode frame by frame. Sets
+# DYN_RPU, DYN_JSON. Non-zero (said why) when it cannot.
+dyn_prepare() {
+    local src=$1 dir=$2 frames=$3 f n
+    if [ "$KEEP_HP" = yes ]; then
+        f="$dir/hdr10plus.json"
+        if [ ! -s "$f" ]; then
+            hdr_hdr10plus_extract "$src" "$f.tmp" && ce_commit "$f.tmp" "$f" ||
+                { rm -f -- "$f.tmp"; log "  could not read the HDR10+ metadata"; return 1; }
+        fi
+        n=$(hdr_hdr10plus_count "$f")
+        [ "$n" = "$frames" ] || { log "  the HDR10+ metadata covers ${n:-no} frames, the video has $frames"; return 1; }
+        DYN_JSON=$f
+    fi
+    if [ -n "$KEEP_DV" ]; then
+        f="$dir/rpu.bin"
+        if [ ! -s "$f" ]; then
+            case $KEEP_DV in
+                keep) hdr_dv_extract "$src" "$f.tmp" ;;
+                convert) hdr_dv_extract "$src" "$f.tmp" convert ;;
+                fromhp) hdr_dv_from_hdr10plus "$DYN_JSON" "$STATIC_JSON" "$f.tmp" ;;
+            esac && ce_commit "$f.tmp" "$f" ||
+                { rm -f -- "$f.tmp"; log "  could not get the Dolby Vision metadata"; return 1; }
+        fi
+        n=$(hdr_dv_count "$f")
+        [ "$n" = "$frames" ] || { log "  the Dolby Vision metadata covers ${n:-no} frames, the video has $frames"; return 1; }
+        DYN_RPU=$f
+    fi
+    [ -z "$DYN_RPU$DYN_JSON" ] || log "  dynamic metadata ready: ${DYN_RPU:+Dolby Vision}${DYN_RPU:+${DYN_JSON:+, }}${DYN_JSON:+HDR10+}, $frames frames"
+}
 
 # saving_ok BYTES VBPS DURATION: a video of BYTES saves MIN_SAVING % or more.
 # Always when the source's bitrate is unknown.
@@ -408,6 +448,7 @@ analyse() {
         [ "$CE_RESUMED" = yes ] || ce_close
         return 2
     fi
+    dyn_prepare "$src" "$CE_DIR" "$(ce_frame_count)" || return 1
     log "  searching $CE_QNAME $Q_MIN-$Q_MAX ($ENC_TITLE): loss <= $MAX_LOSS, worst 2 s <= $MAX_LOW_LOSS, banding <= $CAMBI_MAX; 1 frame in $MEASURE_EVERY"
     for ((i = 0; i < n; i++)); do
         ce_block "$i"
@@ -434,8 +475,9 @@ analyse() {
     # Room for the joined file: the chosen blocks plus every other stream.
     local src_size need
     src_size=$(stat -c %s -- "$src")
-    need=$(awk -v t="$total" -v s="$src_size" -v b="$vbps" -v d="$dur" -v m="$SPACE_MARGIN" \
-        'BEGIN { v = (b == "" ? 0 : b * d / 8); n = t + s - v + m; printf "%.0f", (n < 0 ? 0 : n) }')
+    # Putting dynamic metadata back needs a second joined file and a raw copy of the video.
+    need=$(awk -v t="$total" -v s="$src_size" -v b="$vbps" -v d="$dur" -v m="$SPACE_MARGIN" -v k="$([ -z "$DYN_RPU$DYN_JSON" ] || echo 1)" \
+        'BEGIN { v = (b == "" ? 0 : b * d / 8); j = t + s - v; n = j + m + (k ? j + t : 0); printf "%.0f", (n < 0 ? 0 : n) }')
     space_ok "$need" "$(dirname -- "$TMP")" "the join" || return 1
     log "  joining $n blocks: video $(human "$total"), ~$(calc "int($total * 8 / $dur / 100000) / 10") Mb/s"
     TAG="v$TAG_VERSION; $ENC_TITLE; $CE_QNAME per block: $qs; limits loss<=$MAX_LOSS 2s<=$MAX_LOW_LOSS banding<=$CAMBI_MAX; 1/$MEASURE_EVERY frames; $(date +%F)"
@@ -448,6 +490,9 @@ analyse() {
 # ------------------------------------------------------------------ per file
 
 DONE=0 SKIPPED=0 FAILED=0 SAVED=0 VHEIGHT=0 TMP="" TAG="" EXPECT_FRAMES="" STATIC_JSON='{"master":null,"cll":null}'
+# Dynamic metadata kept: KEEP_DV keep | convert (profile 7) | fromhp (made
+# from HDR10+) | ""; KEEP_HP yes | ""; DYN_RPU and DYN_JSON their files.
+KEEP_DV="" KEEP_HP="" DYN_RPU="" DYN_JSON=""
 
 # skip MSG: logs why the file is left alone and counts it.
 skip() { log "  skip: $1"; SKIPPED=$((SKIPPED + 1)); }
@@ -455,11 +500,11 @@ skip() { log "  skip: $1"; SKIPPED=$((SKIPPED + 1)); }
 # process FILE INDEX TOTAL
 process() {
     local src=$1 tag="[$2/$3]" info start=$SECONDS
-    TMP="${src%.*}$TMP_SUFFIX" EXPECT_FRAMES=""
+    TMP="${src%.*}$TMP_SUFFIX" EXPECT_FRAMES="" KEEP_DV="" KEEP_HP="" DYN_RPU="" DYN_JSON=""
     log "$tag $src"
     if [ -e "$TMP" ] && [ "$DRY_RUN" = no ]; then
         log "  removing a leftover encode from an interrupted run"
-        rm -f -- "$TMP"
+        rm -f -- "$TMP" "$TMP".*
     fi
 
     info=$(ffprobe -v error -show_streams -show_format -of json -- "$src") ||
@@ -496,7 +541,7 @@ process() {
 
     # HDR or not, looked at on every file: encoded as SDR, HDR would be
     # measured wrong and lose its colour description.
-    local frames_json kind file_kind=sdr dropped="" compat
+    local frames_json kind file_kind=sdr dropped="" kept="" dvrec dvp compat el hp=""
     frames_json=$(hdr_probe_frames "$src" 2>/dev/null) || frames_json='{}'
     kind=$(hdr_kind "$vjson" "$frames_json")
     if [ "$kind" = sdr ]; then
@@ -511,24 +556,46 @@ process() {
         case $kind in
             hlg) skip "HLG is not supported"; return ;;
             dolbyvision|hdr10plus)
-                if [ "$DROP_DYNAMIC" = no ]; then
-                    skip "$kind (Dolby Vision / HDR10+); --drop-dynamic keeps the HDR10 base"; return
-                fi
-                # Dolby Vision profiles 5 and 8.4 have no HDR10 picture underneath.
-                compat=$(jq -r '[.side_data_list[]? | select(.side_data_type == "DOVI configuration record")][0].dv_bl_signal_compatibility_id // empty' <<<"$vjson")
+                dvrec=$(hdr_dv_record "$vjson")
+                read -r dvp compat el <<<"$dvrec"
+                hdr_has_hdr10plus "$frames_json" && hp=yes
+                # Dolby Vision profiles 5, 8.2 and 8.4 have no HDR10 picture
+                # underneath (compatibility 1: 8.1; 6: profile 7).
                 if [ "$(jq -r '.color_transfer // empty' <<<"$vjson")" != smpte2084 ] ||
-                    { [ "$kind" = dolbyvision ] && [ "$compat" != 1 ] && [ "$compat" != 6 ]; }; then
+                    { [ -n "$dvrec" ] && [ "$compat" != 1 ] && [ "$compat" != 6 ]; }; then
                     skip "$kind with no HDR10 base layer"; return
                 fi
-                dropped=$kind ;;
+                if [ "$DROP_DYNAMIC" = yes ]; then
+                    dropped=${dvrec:+dolbyvision}; [ -z "$hp" ] || dropped+="${dropped:+ and }hdr10plus"
+                elif [ "$vcodec" != hevc ]; then
+                    skip "$kind in $vcodec; not handled (--drop-dynamic keeps the HDR10 base)"; return
+                else
+                    # Kept: carried over from the source after the encode.
+                    local need_tools=dovi_tool
+                    [ -z "$hp" ] || need_tools+=" hdr10plus_tool"
+                    local t
+                    for t in $need_tools; do
+                        command -v "$t" >/dev/null ||
+                            { skip "keeping $kind needs $need_tools (github.com/quietvoid); --drop-dynamic drops it"; return; }
+                    done
+                    if [ -n "$dvrec" ] && [ "$compat" = 6 ]; then
+                        KEEP_DV=convert kept="Dolby Vision 8.1 kept (from profile $dvp, enhancement layer dropped)"
+                    elif [ -n "$dvrec" ]; then
+                        KEEP_DV=keep kept="Dolby Vision 8.1 kept"
+                    else
+                        KEEP_DV=fromhp kept="Dolby Vision 8.1 from HDR10+"
+                    fi
+                    [ -z "$hp" ] || { KEEP_HP=yes; kept="HDR10+ kept, $kept"; }
+                fi ;;
         esac
         file_kind=hdr10
         STATIC_JSON=$(hdr_static "$vjson" "$frames_json")
     fi
-    set_encoder "$file_kind" "$dropped"
+    set_encoder "$file_kind" "$dropped" "$kept"
     log "  video: $vcodec ${VHEIGHT}p$([ "$file_kind" = sdr ] || echo " HDR10")${vbps:+, $(calc "int($vbps / 100000) / 10") Mb/s}, $(mmss "$dur")"
 
     [ -z "$dropped" ] || log "  dropping the $dropped dynamic metadata; the HDR10 base is encoded"
+    [ -z "$kept" ] || log "  the HDR10 base is encoded; $kept"
     [ "$file_kind" = sdr ] || log "  HDR10 metadata: mastering $(jq -c '.master // "none"' <<<"$STATIC_JSON"), light level $(jq -c '.cll // "none"' <<<"$STATIC_JSON")"
 
     # Room for the work before any of it starts: block encodes and the joined
@@ -538,10 +605,10 @@ process() {
     if [ "$MODE" = analysis ]; then
         cdir=$(ce_dir_for "$src")
         [ ! -d "$cdir" ] || work=$(du -sb -- "$cdir" | cut -f1)
-        need=$(awk -v s="$src_size" -v p="$MIN_SAVING" -v m="$SPACE_MARGIN" -v w="$work" \
-            'BEGIN { n = s * 2 * (100 - p) / 100 + m - w; printf "%.0f", (n < 0 ? 0 : n) }')
+        need=$(awk -v s="$src_size" -v p="$MIN_SAVING" -v m="$SPACE_MARGIN" -v w="$work" -v k="$([ -z "$kept" ] || echo 1)" \
+            'BEGIN { n = s * (k ? 3 : 2) * (100 - p) / 100 + m - w; printf "%.0f", (n < 0 ? 0 : n) }')
     else
-        need=$((src_size + SPACE_MARGIN))
+        need=$((src_size * $([ -z "$kept" ] && echo 1 || echo 3) + SPACE_MARGIN))
     fi
     if [ "$DRY_RUN" = yes ]; then
         log "  would need $(human "$need") free, has $(human "$(free_bytes "$(dirname -- "$src")")")"
@@ -573,6 +640,10 @@ process() {
             [ -n "$key" ] && clear_tags+=(-metadata:s:v:0 "$key=")
         done < <(jq -r '(.tags // {}) | keys[] | select(test("^(BPS|NUMBER_OF_BYTES|NUMBER_OF_FRAMES|DURATION|_STATISTICS_)"))' <<<"$vjson")
         ce_covers "$src" "$LOGDIR" || { log "  FAILED: could not copy the cover pictures; original kept"; FAILED=$((FAILED + 1)); return; }
+        if [ -n "$KEEP_DV$KEEP_HP" ]; then
+            EXPECT_FRAMES=$(ffprobe -v error -count_packets -select_streams v:0 -show_entries stream=nb_read_packets -of json -- "$src" | jq -r '.streams[0].nb_read_packets')
+            dyn_prepare "$src" "$LOGDIR" "$EXPECT_FRAMES" || { log "  FAILED: original kept"; FAILED=$((FAILED + 1)); return; }
+        fi
         log "  encoding ($ENC_TITLE)..."
         CURRENT_TMP=$TMP
         # Cover pictures go back as attachments (CE_COVER_ARGS), not video.
@@ -582,6 +653,16 @@ process() {
             -metadata MKV_SHRINK="$TAG" -max_muxing_queue_size 4096 -max_interleave_delta 0 -f matroska "$TMP"; then
             rm -f -- "$TMP"; CURRENT_TMP=""
             log "  FAILED: ffmpeg stopped with an error; original kept"
+            FAILED=$((FAILED + 1)); return
+        fi
+    fi
+
+    # The dynamic metadata back into the new video stream.
+    if [ -n "$DYN_RPU$DYN_JSON" ]; then
+        log "  putting the dynamic metadata back..."
+        if ! { hdr_dynamic_inject "$TMP" "$TMP.dyn" "$DYN_RPU" "$DYN_JSON" && mv -f -- "$TMP.dyn" "$TMP"; }; then
+            rm -f -- "$TMP" "$TMP".*; CURRENT_TMP=""
+            log "  FAILED: could not put the dynamic metadata back; original kept${MODE/analysis/; a rerun resumes the block work}"
             FAILED=$((FAILED + 1)); return
         fi
     fi
@@ -628,8 +709,24 @@ process() {
         jq -e --argjson s "$STATIC_JSON" '[.streams[] | select(.codec_type == "video")][0]
             | .color_transfer == "smpte2084" and .color_primaries == "bt2020"
               and ($s.master == null or any(.side_data_list[]?; .side_data_type == "Mastering display metadata"))
-              and (any(.side_data_list[]?; .side_data_type == "DOVI configuration record") | not)' <<<"$out" >/dev/null ||
+              and (if $dv then any(.side_data_list[]?; .side_data_type == "DOVI configuration record"
+                                   and .dv_profile == 8 and .dv_bl_signal_compatibility_id == 1)
+                   else (any(.side_data_list[]?; .side_data_type == "DOVI configuration record") | not) end)' \
+            --argjson dv "$([ -n "$DYN_RPU" ] && echo true || echo false)" <<<"$out" >/dev/null ||
             problem="HDR metadata missing in the encode"
+    fi
+    # Kept dynamic metadata: there, and for every frame.
+    if [ -z "$problem" ] && [ -n "$DYN_RPU$DYN_JSON" ]; then
+        local n_dyn
+        if [ -n "$DYN_RPU" ]; then
+            hdr_dv_extract "$TMP" "$TMP.check.rpu" && n_dyn=$(hdr_dv_count "$TMP.check.rpu") || n_dyn=""
+            [ "$n_dyn" = "$EXPECT_FRAMES" ] || problem="Dolby Vision metadata for ${n_dyn:-no} frames, the video has $EXPECT_FRAMES"
+        fi
+        if [ -z "$problem" ] && [ -n "$DYN_JSON" ]; then
+            hdr_hdr10plus_extract "$TMP" "$TMP.check.json" && n_dyn=$(hdr_hdr10plus_count "$TMP.check.json") || n_dyn=""
+            [ "$n_dyn" = "$EXPECT_FRAMES" ] || problem="HDR10+ metadata for ${n_dyn:-no} frames, the video has $EXPECT_FRAMES"
+        fi
+        rm -f -- "$TMP.check.rpu" "$TMP.check.json"
     fi
     if [ -z "$problem" ] && [ -z "$(shrink_tag "$out")" ]; then problem="the MKV_SHRINK tag is missing"; fi
     if [ -z "$problem" ] && [ -n "$EXPECT_FRAMES" ]; then

@@ -17,6 +17,7 @@ export MKV_SHRINK_INHIBITED=1
 
 . "$HERE/assert.sh"
 . "$HERE/fixtures.sh"
+. "$HERE/../hdr.sh"
 
 # The CQ list the current code chooses for sdr.mkv with --block-seconds 5.
 SDR_BASELINE_QS="26 25 27"
@@ -31,6 +32,9 @@ fixture() {
             hdr10-nomaster) fx_hdr10 "$CACHE" nomaster >/dev/null ;;
             hdr-ffv1) fx_hdr_ffv1 "$CACHE" >/dev/null ;;
             cover) fx_cover "$CACHE" >/dev/null ;;
+            dv81) fx_dv81 "$CACHE" >/dev/null ;;
+            hdr10plus) fx_hdr10plus "$CACHE" >/dev/null ;;
+            dv-hdr10plus) fx_dv_hdr10plus "$CACHE" >/dev/null ;;
         esac || { echo "cannot build fixture $f" >&2; exit 2; }
         cp -- "$CACHE/$f.mkv" "$W/"
     done
@@ -255,6 +259,97 @@ t_verdict_limits() {
     assert_eq 0 "$RC" "limits verdict: other settings exit 0"
     assert_contains "$LOG" "encoded 1" "limits verdict: other settings analyse again"
     assert_eq "$SDR_BASELINE_QS" "$(qs_of "$W/sdr.mkv")" "limits verdict: same CQs"
+}
+
+# Dynamic metadata (Dolby Vision, HDR10+) needs dovi_tool and hdr10plus_tool.
+dyn_tools() {
+    command -v dovi_tool >/dev/null && command -v hdr10plus_tool >/dev/null && return 0
+    echo "    skipped: needs dovi_tool and hdr10plus_tool"; return 1
+}
+vjson_of() { ffprobe -v error -select_streams v:0 -show_streams -of json -- "$1" | jq -c '.streams[0]'; }
+dv_of() { hdr_dv_record "$(vjson_of "$1")"; }
+rpu_of() { hdr_dv_extract "$1" "$2" && hdr_dv_count "$2"; }
+hp_count_of() { hdr_hdr10plus_extract "$1" "$W/hp-check.json" && hdr_hdr10plus_count "$W/hp-check.json"; }
+
+t_dv_kept() {
+    dyn_tools || return 0
+    fixture dv81
+    rpu_of "$W/dv81.mkv" "$W/src.rpu" >/dev/null
+    shrink --hdr --block-seconds 5 "$W/dv81.mkv"
+    assert_eq 0 "$RC" "dv kept: exit 0"
+    assert_contains "$(tag_of "$W/dv81.mkv")" "HDR10, Dolby Vision 8.1 kept" "dv kept: tag"
+    assert_eq "8 1 0" "$(dv_of "$W/dv81.mkv")" "dv kept: 8.1 record"
+    assert_eq 240 "$(rpu_of "$W/dv81.mkv" "$W/out.rpu")" "dv kept: an RPU a frame"
+    assert_ok "dv kept: the source's RPU, unchanged" cmp -s "$W/src.rpu" "$W/out.rpu"
+    assert_eq 24/1 "$(jq -r .r_frame_rate <<<"$(vjson_of "$W/dv81.mkv")")" "dv kept: frame rate"
+    assert_eq "" "$(find "$W" -name '*shrink-tmp*')" "dv kept: no work files left"
+}
+
+t_dv_fixed() {
+    dyn_tools || return 0
+    fixture dv81
+    shrink --hdr --crf 30 "$W/dv81.mkv"
+    assert_eq 0 "$RC" "dv --crf: exit 0"
+    assert_eq "8 1 0" "$(dv_of "$W/dv81.mkv")" "dv --crf: 8.1 record"
+    assert_eq 240 "$(rpu_of "$W/dv81.mkv" "$W/out.rpu")" "dv --crf: an RPU a frame"
+}
+
+t_dv_drop() {
+    dyn_tools || return 0
+    fixture dv-hdr10plus
+    shrink --hdr --drop-dynamic --block-seconds 5 "$W/dv-hdr10plus.mkv"
+    assert_eq 0 "$RC" "drop: exit 0"
+    assert_contains "$(tag_of "$W/dv-hdr10plus.mkv")" "dropped dolbyvision and hdr10plus" "drop: tag"
+    assert_eq "" "$(dv_of "$W/dv-hdr10plus.mkv")" "drop: no dv record"
+    assert_fail "drop: no hdr10+" hp_count_of "$W/dv-hdr10plus.mkv"
+}
+
+t_dv_no_tool() {
+    fixture dv81
+    local before nopath
+    before=$(md5sum <"$W/dv81.mkv")
+    nopath=$(tr ':' '\n' <<<"$PATH" | grep -v '/\.cargo/bin$' | paste -sd:)
+    if PATH=$nopath command -v dovi_tool >/dev/null; then echo "    skipped: dovi_tool is outside ~/.cargo/bin"; return 0; fi
+    PATH=$nopath shrink --hdr --block-seconds 5 "$W/dv81.mkv"
+    assert_eq 0 "$RC" "no tool: exit 0"
+    assert_contains "$LOG" "keeping dolbyvision needs dovi_tool" "no tool: says what is missing"
+    assert_contains "$LOG" "--drop-dynamic drops it" "no tool: says the way out"
+    assert_eq "$before" "$(md5sum <"$W/dv81.mkv")" "no tool: original untouched"
+}
+
+t_hdr10plus_kept() {
+    dyn_tools || return 0
+    fixture hdr10plus
+    shrink --hdr --block-seconds 5 "$W/hdr10plus.mkv"
+    assert_eq 0 "$RC" "hdr10+: exit 0"
+    assert_contains "$(tag_of "$W/hdr10plus.mkv")" "HDR10+ kept, Dolby Vision 8.1 from HDR10+" "hdr10+: tag"
+    assert_eq 240 "$(hp_count_of "$W/hdr10plus.mkv")" "hdr10+: kept for every frame"
+    assert_eq "8 1 0" "$(dv_of "$W/hdr10plus.mkv")" "hdr10+: dv 8.1 made from it"
+    assert_eq 240 "$(rpu_of "$W/hdr10plus.mkv" "$W/out.rpu")" "hdr10+: an RPU a frame"
+}
+
+t_dv_and_hdr10plus() {
+    dyn_tools || return 0
+    fixture dv-hdr10plus
+    rpu_of "$W/dv-hdr10plus.mkv" "$W/src.rpu" >/dev/null
+    shrink --hdr --block-seconds 5 "$W/dv-hdr10plus.mkv"
+    assert_eq 0 "$RC" "both: exit 0"
+    assert_contains "$(tag_of "$W/dv-hdr10plus.mkv")" "HDR10+ kept, Dolby Vision 8.1 kept" "both: tag"
+    rpu_of "$W/dv-hdr10plus.mkv" "$W/out.rpu" >/dev/null
+    assert_ok "both: the source's RPU, not one made from HDR10+" cmp -s "$W/src.rpu" "$W/out.rpu"
+    assert_eq 240 "$(hp_count_of "$W/dv-hdr10plus.mkv")" "both: hdr10+ for every frame"
+}
+
+t_dv_reuses_drop_work() {
+    dyn_tools || return 0
+    fixture dv81
+    MKV_SHRINK_DURATION_TOLERANCE=-1 shrink --hdr --drop-dynamic --block-seconds 5 "$W/dv81.mkv"
+    assert_contains "$LOG" "the block work is kept" "reuse: drop run kept its blocks"
+    shrink --hdr --block-seconds 5 "$W/dv81.mkv"
+    assert_eq 0 "$RC" "reuse: keep run exit 0"
+    assert_contains "$LOG" "resuming earlier work" "reuse: resumed"
+    assert_fail "reuse: no block encoded again" grep -q "VMAF loss" "$W/log"
+    assert_eq "8 1 0" "$(dv_of "$W/dv81.mkv")" "reuse: dv kept"
 }
 
 TESTS=("$@")

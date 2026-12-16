@@ -352,6 +352,22 @@ t_dv_reuses_drop_work() {
     assert_eq "8 1 0" "$(dv_of "$W/dv81.mkv")" "reuse: dv kept"
 }
 
+t_skip_summary() {
+    fixture sdr hdr10 hdr-ffv1
+    shrink --block-seconds 5 "$W/sdr.mkv"
+    assert_eq 0 "$RC" "summary: first run exit 0"
+    shrink --block-seconds 5 "$W"
+    assert_eq 0 "$RC" "summary: folder run exit 0"
+    local tail_log
+    tail_log=$(sed -n '/\] skipped:$/,$p' "$W/log")
+    assert_contains "$tail_log" "  HDR (run with --hdr): 2" "summary: HDR files counted under their reason"
+    assert_contains "$tail_log" "    $W/hdr10.mkv" "summary: HDR file listed"
+    assert_contains "$tail_log" "    $W/hdr-ffv1.mkv" "summary: other HDR file listed"
+    assert_contains "$tail_log" "  done already: 1" "summary: done files counted"
+    case $tail_log in *"$W/sdr.mkv"*) assert_eq "not listed" "listed" "summary: done files not listed" ;;
+        *) assert_eq ok ok "summary: done files not listed" ;; esac
+}
+
 TESTS=("$@")
 [ ${#TESTS[@]} -gt 0 ] || mapfile -t TESTS < <(declare -F | awk '$3 ~ /^t_/ && $3 != "t_done" { print $3 }')
 for t in "${TESTS[@]}"; do

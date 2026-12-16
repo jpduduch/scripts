@@ -108,7 +108,8 @@ is encoded and compared, whole, with the original, and the smallest encode
 that passes the limits below is kept. Files done are tagged and skipped on
 the next run; an interrupted file resumes at its block, and a file the
 analysis leaves alone is remembered (.NAME.chunks/verdict), so later runs with
-the same settings skip it at once. Made to run
+the same settings skip it at once. The run ends with the skipped files,
+grouped by why. Made to run
 unattended: roughly an hour a 24-minute 1080p episode, most of it measuring.
 
 Quality limits:
@@ -402,6 +403,14 @@ saving_ok() {
 }
 saving_msg() { echo "the video would come to $(human "$1"), under $MIN_SAVING% less than now; the original stays"; }
 
+# verdict_reason KIND: the short reason for the end-of-run list.
+verdict_reason() {
+    case $1 in
+        limits) echo "fails the limits even at the lowest $CE_QNAME" ;;
+        *) echo "saves less than --min-saving" ;;
+    esac
+}
+
 # verdict KIND DATA MSG: the analysis leaves the file alone. The verdict is
 # the same on every run with these settings, so it is kept in the work folder
 # (only the key and the verdict, a few bytes): a rerun skips the file at once
@@ -409,6 +418,7 @@ saving_msg() { echo "the video would come to $(human "$1"), under $MIN_SAVING% l
 # bytes, checked again, since MIN_SAVING is not in the settings).
 verdict() {
     log "  skip: $3"
+    SKIP_REASON=$(verdict_reason "$1")
     find "$CE_DIR" -mindepth 1 ! -name key -delete
     printf '%s %s\n%s\n' "$1" "$2" "$3" >"$CE_DIR/verdict.tmp" && ce_commit "$CE_DIR/verdict.tmp" "$CE_DIR/verdict"
     CE_DIR=""
@@ -428,6 +438,7 @@ analyse() {
             msg=$(sed -n 2p -- "$CE_DIR/verdict")
             [ "$kind" = limits ] || msg=$(saving_msg "$data")
             log "  skip: $msg (found by an earlier run with these settings; remove $CE_DIR to analyse it again)"
+            SKIP_REASON=$(verdict_reason "$kind")
             CE_DIR=""; return 3
         fi
         # A lower --min-saving than when it was skipped: analyse it again.
@@ -495,11 +506,39 @@ DONE=0 SKIPPED=0 FAILED=0 SAVED=0 VHEIGHT=0 TMP="" TAG="" EXPECT_FRAMES="" STATI
 KEEP_DV="" KEEP_HP="" DYN_RPU="" DYN_JSON=""
 
 # skip MSG: logs why the file is left alone and counts it.
-skip() { log "  skip: $1"; SKIPPED=$((SKIPPED + 1)); }
+# Skipped files, "REASON<tab>FILE", for the list at the end of the run;
+# SKIP_REASON is how analyse says why it left a file alone.
+SKIP_LIST=() SKIP_REASON="" CUR_FILE=""
+# note_skip REASON: counts the current file as skipped, for REASON (short).
+note_skip() { SKIPPED=$((SKIPPED + 1)); SKIP_LIST+=("$1"$'\t'"$CUR_FILE"); }
+# skip REASON MSG: logs why the file is left alone (MSG) and counts it.
+skip() { log "  skip: $2"; note_skip "$1"; }
+
+# skip_summary: the skipped files grouped by reason, in the order the reasons
+# first came up; files done already only counted (on a rerun they are most).
+skip_summary() {
+    [ ${#SKIP_LIST[@]} -gt 0 ] || return 0
+    local -a order=()
+    local -A files=() count=()
+    local e r
+    for e in "${SKIP_LIST[@]}"; do
+        r=${e%%$'\t'*}
+        [ -n "${count[$r]:-}" ] || { order+=("$r"); count[$r]=0; files[$r]=""; }
+        count[$r]=$((count[$r] + 1))
+        files[$r]+="${e#*$'\t'}"$'\n'
+    done
+    log "skipped:"
+    for r in "${order[@]}"; do
+        log "  $r: ${count[$r]}"
+        [ "$r" = "done already" ] && continue
+        while IFS= read -r e; do [ -z "$e" ] || log "    $e"; done <<<"${files[$r]}"
+    done
+}
 
 # process FILE INDEX TOTAL
 process() {
     local src=$1 tag="[$2/$3]" info start=$SECONDS
+    CUR_FILE=$src SKIP_REASON=""
     TMP="${src%.*}$TMP_SUFFIX" EXPECT_FRAMES="" KEEP_DV="" KEEP_HP="" DYN_RPU="" DYN_JSON=""
     log "$tag $src"
     if [ -e "$TMP" ] && [ "$DRY_RUN" = no ]; then
@@ -512,7 +551,7 @@ process() {
     local done_tag
     done_tag=$(shrink_tag "$info")
     if [ -n "$done_tag" ]; then
-        log "  skip: done already ($done_tag)"; SKIPPED=$((SKIPPED + 1))
+        skip "done already" "done already ($done_tag)"
         # Power lost between the final rename and the clean-up leaves the
         # block work behind.
         local left
@@ -527,9 +566,9 @@ process() {
     # The main video: the first video stream that is not a cover picture.
     local vjson vcodec vbps dur
     vjson=$(jq -c '[.streams[] | select(.codec_type == "video" and (.disposition.attached_pic // 0) == 0)][0] // empty' <<<"$info")
-    if [ -z "$vjson" ]; then log "  skip: no video"; SKIPPED=$((SKIPPED + 1)); return; fi
+    if [ -z "$vjson" ]; then skip "no video" "no video"; return; fi
     if [ "$(jq -r '.index' <<<"$vjson")" != "$(jq -r '[.streams[] | select(.codec_type == "video")][0].index' <<<"$info")" ]; then
-        log "  skip: a cover picture comes before the video; not handled"; SKIPPED=$((SKIPPED + 1)); return
+        skip "cover picture before the video" "a cover picture comes before the video; not handled"; return
     fi
     vcodec=$(jq -r '.codec_name' <<<"$vjson")
     VHEIGHT=$(jq -r '.height // 0' <<<"$vjson")
@@ -546,15 +585,15 @@ process() {
     kind=$(hdr_kind "$vjson" "$frames_json")
     if [ "$kind" = sdr ]; then
         case "$vcodec" in
-            hevc|av1) skip "video is already $vcodec (not by this script)"; return ;;
+            hevc|av1) skip "already HEVC/AV1" "video is already $vcodec (not by this script)"; return ;;
         esac
     elif [ "$HDR" = no ]; then
-        skip "HDR video ($kind); --hdr handles it"; return
+        skip "HDR (run with --hdr)" "HDR video ($kind); --hdr handles it"; return
     elif [ "$vcodec" = av1 ]; then
-        skip "HDR video in AV1; not handled"; return
+        skip "HDR in AV1 (not handled)" "HDR video in AV1; not handled"; return
     else
         case $kind in
-            hlg) skip "HLG is not supported"; return ;;
+            hlg) skip "HLG (not supported)" "HLG is not supported"; return ;;
             dolbyvision|hdr10plus)
                 dvrec=$(hdr_dv_record "$vjson")
                 read -r dvp compat el <<<"$dvrec"
@@ -563,12 +602,12 @@ process() {
                 # underneath (compatibility 1: 8.1; 6: profile 7).
                 if [ "$(jq -r '.color_transfer // empty' <<<"$vjson")" != smpte2084 ] ||
                     { [ -n "$dvrec" ] && [ "$compat" != 1 ] && [ "$compat" != 6 ]; }; then
-                    skip "$kind with no HDR10 base layer"; return
+                    skip "Dolby Vision without an HDR10 base" "$kind with no HDR10 base layer"; return
                 fi
                 if [ "$DROP_DYNAMIC" = yes ]; then
                     dropped=${dvrec:+dolbyvision}; [ -z "$hp" ] || dropped+="${dropped:+ and }hdr10plus"
                 elif [ "$vcodec" != hevc ]; then
-                    skip "$kind in $vcodec; not handled (--drop-dynamic keeps the HDR10 base)"; return
+                    skip "Dolby Vision/HDR10+ outside HEVC" "$kind in $vcodec; not handled (--drop-dynamic keeps the HDR10 base)"; return
                 else
                     # Kept: carried over from the source after the encode.
                     local need_tools=dovi_tool
@@ -576,7 +615,7 @@ process() {
                     local t
                     for t in $need_tools; do
                         command -v "$t" >/dev/null ||
-                            { skip "keeping $kind needs $need_tools (github.com/quietvoid); --drop-dynamic drops it"; return; }
+                            { skip "needs $need_tools" "keeping $kind needs $need_tools (github.com/quietvoid); --drop-dynamic drops it"; return; }
                     done
                     if [ -n "$dvrec" ] && [ "$compat" = 6 ]; then
                         KEEP_DV=convert kept="Dolby Vision 8.1 kept (from profile $dvp, enhancement layer dropped)"
@@ -621,7 +660,7 @@ process() {
         case $? in
             0) ;;
             2) DONE=$((DONE + 1)); return ;;
-            3) SKIPPED=$((SKIPPED + 1)); return ;;
+            3) note_skip "$SKIP_REASON"; return ;;
             *) log "  FAILED: original kept; a rerun resumes the block work"; FAILED=$((FAILED + 1)); return ;;
         esac
     else
@@ -809,4 +848,5 @@ if [ "$DRY_RUN" = yes ]; then
 else
     log "encoded $DONE, skipped $SKIPPED, failed $FAILED; saved $(human "$SAVED")"
 fi
+skip_summary
 [ "$FAILED" -eq 0 ]

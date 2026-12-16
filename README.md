@@ -135,6 +135,7 @@ cd ../.. && ./bootstrap.sh          # then re-test before committing
 | --- | --- |
 | Done | Every command in the table above works on its listed platforms. `url-to-md.sh` and `md-to-epub.sh` open their output folder on macOS and Linux (2026-12-09). |
 | Waiting | `dvd-to-mkv.sh`: the OCR step is not tested yet. |
+| Waiting | **`mkv-shrink.sh --hdr` still needs a test by eye on an HDR TV** (the user, LG C2). On the flash drive labelled TEMP: the original 30-min Blade Runner 2049 cut and its encodes (HDR10, and Dolby Vision 8.1). Compare the encode with the original at 6:04, 2:53 and 4:02 (closest to the quality limit) and 14:06, 5:05 (most banding); then loosen or tighten the HDR limits (Task 7 of `docs/superpowers/plans/2026-12-15-mkv-shrink-hdr.md`). Also open: Dolby Vision played on the TV's own player (Task 6 of `docs/superpowers/plans/2026-12-16-mkv-shrink-dolby-vision.md`). The test files on disk were deleted; the flash drive holds the only copies of the encodes. |
 | In progress | `mkv-shrink.sh`: 1-minute blocks, the free-space check and `--hdr`/`--drop-dynamic` are done (2026-12-15), Dolby Vision / HDR10+ kept (2026-12-16, `docs/superpowers/plans/2026-12-16-mkv-shrink-dolby-vision.md`), but `--hdr` is **not calibrated**: its quality limits are the SDR ones until Task 7 of the live plan, `docs/superpowers/plans/2026-12-15-mkv-shrink-hdr.md`, is done on a real film and an HDR TV. That plan stays the live plan until then. |
 
 ### Files not covered above

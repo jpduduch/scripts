@@ -75,4 +75,56 @@ if [ "${1:-}" != --no-ffmpeg ]; then
     assert_ok "this ffmpeg's CAMBI takes eotf=pq" hdr_cambi_supported
 fi
 
+echo "hdr_dv_record, hdr_has_hdr10plus"
+assert_eq "7 6 1" "$(hdr_dv_record "$(d vjson-dv)")" "profile 7, compat 6, enhancement layer"
+assert_eq "" "$(hdr_dv_record "$(d vjson-hdr10)")" "no record"
+assert_ok "hdr10+ frames" hdr_has_hdr10plus "$(d frames-hdr10plus)"
+assert_fail "hdr10 frames" hdr_has_hdr10plus "$(d frames-hdr10)"
+
+if [ "${1:-}" = --no-ffmpeg ]; then
+    :
+elif ! command -v dovi_tool >/dev/null || ! command -v hdr10plus_tool >/dev/null || ! command -v mkvmerge >/dev/null; then
+    echo "dynamic metadata: skipped (needs dovi_tool, hdr10plus_tool, mkvtoolnix)"
+else
+    echo "dynamic metadata (extract, generate, inject)"
+    . "$HERE/fixtures.sh"
+    CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/mkv-shrink-tests"
+    W=$(mktemp -d -t hdr-test.XXXXXX)
+    DV=$(fx_dv81 "$CACHE") && HP=$(fx_hdr10plus "$CACHE") && H10=$(fx_hdr10 "$CACHE") || { echo "cannot build fixtures" >&2; exit 2; }
+    assert_ok "dv extract" hdr_dv_extract "$DV" "$W/rpu.bin"
+    assert_eq 240 "$(hdr_dv_count "$W/rpu.bin")" "dv: one RPU a frame"
+    assert_ok "dv extract, profile 7 conversion on an 8.1 RPU" hdr_dv_extract "$DV" "$W/rpu-m2.bin" convert
+    assert_eq 240 "$(hdr_dv_count "$W/rpu-m2.bin")" "dv convert: one RPU a frame"
+    assert_ok "hdr10+ extract" hdr_hdr10plus_extract "$HP" "$W/hp.json"
+    assert_eq 240 "$(hdr_hdr10plus_count "$W/hp.json")" "hdr10+: one entry a frame"
+    assert_fail "hdr10+ extract from a file with none" hdr_hdr10plus_extract "$H10" "$W/none.json"
+    S=$(hdr_static "$(ffprobe -v error -select_streams v:0 -show_streams -of json -- "$H10" | jq -c '.streams[0]')" "$(hdr_probe_frames "$H10")")
+    assert_ok "dv from hdr10+" hdr_dv_from_hdr10plus "$W/hp.json" "$S" "$W/gen.bin"
+    assert_eq 240 "$(hdr_dv_count "$W/gen.bin")" "dv from hdr10+: one RPU a frame"
+    assert_contains "$(dovi_tool info -s -i "$W/gen.bin")" "Profile: 8" "dv from hdr10+: profile 8"
+    # Into the plain HDR10 fixture, with a named, default video track.
+    cp -- "$H10" "$W/in.mkv"
+    mkvpropedit --quiet "$W/in.mkv" --edit track:v1 --set name=Feature --set flag-default=1 --set language=en
+    assert_ok "inject both" hdr_dynamic_inject "$W/in.mkv" "$W/out.mkv" "$W/rpu.bin" "$W/hp.json"
+    OUTV=$(ffprobe -v error -select_streams v:0 -show_streams -of json -- "$W/out.mkv" | jq -c '.streams[0]')
+    assert_eq "8 1 0" "$(hdr_dv_record "$OUTV")" "inject: dv 8.1 record"
+    assert_ok "inject: hdr10+ in the frames" hdr_has_hdr10plus "$(hdr_probe_frames "$W/out.mkv")"
+    hdr_dv_extract "$W/out.mkv" "$W/back.bin"
+    assert_ok "inject: the RPU read back is the one put in" cmp -s "$W/rpu.bin" "$W/back.bin"
+    hdr_hdr10plus_extract "$W/out.mkv" "$W/back.json"
+    assert_eq 240 "$(hdr_hdr10plus_count "$W/back.json")" "inject: hdr10+ read back, one a frame"
+    assert_eq 24/1 "$(jq -r .r_frame_rate <<<"$OUTV")" "inject: frame rate kept"
+    P=$(mkvmerge -J "$W/out.mkv")
+    assert_eq '["video","audio"]' "$(jq -c '[.tracks[].type]' <<<"$P")" "inject: tracks kept, video first"
+    assert_eq "Feature en true" "$(jq -r '.tracks[0].properties | "\(.track_name) \(.language_ietf) \(.default_track)"' <<<"$P")" "inject: video track name, language, flag kept"
+    assert_eq "$(mkvmerge -J "$W/in.mkv" | jq '.tracks[0].properties.default_duration')" "$(jq '.tracks[0].properties.default_duration' <<<"$P")" "inject: default duration kept"
+    diff <(ffprobe -v error -select_streams v:0 -show_entries packet=pts -of csv=p=0 -- "$W/in.mkv") \
+        <(ffprobe -v error -select_streams v:0 -show_entries packet=pts -of csv=p=0 -- "$W/out.mkv") >/dev/null
+    assert_eq 0 "$?" "inject: every timestamp kept"
+    assert_fail "inject: a missing RPU fails" hdr_dynamic_inject "$W/in.mkv" "$W/bad.mkv" "$W/nope.bin" ""
+    assert_fail "inject: no output left after a failure" test -e "$W/bad.mkv"
+    assert_eq "" "$(find "$W" -name '*.hevc' -o -name '*.ts')" "inject: no work files left"
+    rm -rf -- "$W"
+fi
+
 t_done

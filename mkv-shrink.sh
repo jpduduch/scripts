@@ -535,10 +535,13 @@ process() {
         while read -r key; do
             [ -n "$key" ] && clear_tags+=(-metadata:s:v:0 "$key=")
         done < <(jq -r '(.tags // {}) | keys[] | select(test("^(BPS|NUMBER_OF_BYTES|NUMBER_OF_FRAMES|DURATION|_STATISTICS_)"))' <<<"$vjson")
+        ce_covers "$src" "$LOGDIR" || { log "  FAILED: could not copy the cover pictures; original kept"; FAILED=$((FAILED + 1)); return; }
         log "  encoding ($ENC_TITLE)..."
         CURRENT_TMP=$TMP
-        if ! ffmpeg -nostdin -hide_banner -loglevel error -stats -i "$src" -map 0 \
-            -c copy -c:v:0 "$CE_ENC_CODEC" "${CE_ENC_OPTS[@]}" "${rate[@]}" "${clear_tags[@]}" \
+        # Cover pictures go back as attachments (CE_COVER_ARGS), not video.
+        if ! ffmpeg -nostdin -hide_banner -loglevel error -stats -i "$src" \
+            -map 0:V:0 -map '0:a?' -map '0:s?' -map '0:d?' -map '0:t?' \
+            -c copy -c:v:0 "$CE_ENC_CODEC" "${CE_ENC_OPTS[@]}" "${rate[@]}" "${clear_tags[@]}" "${CE_COVER_ARGS[@]}" \
             -metadata MKV_SHRINK="$TAG" -max_muxing_queue_size 4096 -max_interleave_delta 0 -f matroska "$TMP"; then
             rm -f -- "$TMP"; CURRENT_TMP=""
             log "  FAILED: ffmpeg stopped with an error; original kept"
@@ -556,7 +559,7 @@ process() {
     if [ "$file_kind" = hdr10 ]; then
         local -a hdr_args
         mapfile -t hdr_args < <(hdr_mkvpropedit_args "$STATIC_JSON")
-        if ! quiet mkvpropedit "$TMP" "${hdr_args[@]}"; then
+        if ! quiet mkvpropedit --quiet "$TMP" "${hdr_args[@]}"; then
             rm -f -- "$TMP"; CURRENT_TMP=""
             log "  FAILED: mkvpropedit could not write the HDR metadata; original kept${MODE/analysis/; a rerun resumes the block work}"
             FAILED=$((FAILED + 1)); return

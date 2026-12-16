@@ -44,3 +44,17 @@ fx_hdr_ffv1() {
         -c:v ffv1 -pix_fmt yuv420p10le "$out" || return 1
     printf '%s\n' "$out"
 }
+
+# fx_cover DIR: cover.mkv, sdr.mkv with a JPEG poster attachment (which
+# ffmpeg reads as a cover-picture video stream).
+fx_cover() {
+    local out="$1/cover.mkv"
+    mkdir -p -- "$1"
+    if [ ! -s "$out" ]; then
+        fx_sdr "$1" >/dev/null || return 1
+        _fx_ff -f lavfi -i testsrc2=s=300x450:d=0.04 -frames:v 1 "$1/poster.jpg" &&
+            mkvmerge -q -o "$out" "$1/sdr.mkv" --attachment-name poster \
+                --attachment-mime-type image/jpeg --attach-file "$1/poster.jpg" || return 1
+    fi
+    printf '%s\n' "$out"
+}

@@ -308,6 +308,28 @@ ce_search() {
 # nothing passed).
 ce_chosen() { cat -- "$CE_DIR/b$1.done" 2>/dev/null; }
 
+# ce_covers SRC DIR: the cover pictures of SRC (image attachments, which
+# ffmpeg reads as cover-picture video streams and, copied, would write back as
+# video tracks) saved into DIR; sets CE_COVER_ARGS to the ffmpeg output
+# arguments that attach them again, with their name and type. The caller
+# maps no video stream of SRC but the one it encodes.
+ce_covers() {
+    local info n_att i=0 idx name mime f
+    CE_COVER_ARGS=()
+    info=$(ffprobe -v error -show_streams -of json -- "$1") || return 1
+    # -attach streams come after the attachments mapped from SRC.
+    n_att=$(jq '[.streams[] | select(.codec_type == "attachment")] | length' <<<"$info")
+    while IFS=$'\t' read -r idx name mime; do
+        [ -n "$idx" ] || continue
+        f="$2/cover$i.img"
+        quiet ffmpeg -nostdin -v error -y -i "$1" -map "0:$idx" -c copy -frames:v 1 -f image2 "$f" || return 1
+        CE_COVER_ARGS+=(-attach "$f" -metadata:s:t:$((n_att + i)) "mimetype=$mime" -metadata:s:t:$((n_att + i)) "filename=$name")
+        i=$((i + 1))
+    done < <(jq -r '.streams[] | select(.codec_type == "video" and (.disposition.attached_pic // 0) == 1)
+        | ((.tags // {}) | with_entries(.key |= ascii_downcase)) as $t
+        | [.index, ($t.filename // "cover\(.index).jpg"), ($t.mimetype // "image/jpeg")] | @tsv' <<<"$info")
+}
+
 # ce_join OUT [TAG]: the chosen block encodes, in order, as the video of OUT,
 # with every other stream, the chapters and metadata copied from the original,
 # and TAG, if given, as the MKV_SHRINK global tag.
@@ -334,8 +356,9 @@ ce_join() {
     local lang title
     lang=$(ffprobe -v error -select_streams V:0 -show_entries stream_tags=language -of csv=p=0 -- "$CE_SRC")
     title=$(ffprobe -v error -select_streams V:0 -show_entries stream_tags=title -of csv=p=0 -- "$CE_SRC")
+    ce_covers "$CE_SRC" "$CE_DIR" || { log "  could not copy the cover pictures"; return 1; }
     quiet ffmpeg -nostdin -v error -y -f concat -safe 0 -i "$list" -i "$CE_SRC" \
-        -map 0:v:0 -map 1 -map -1:V -c copy -map_metadata 1 -map_chapters 1 \
+        -map 0:v:0 -map 1 -map -1:v -c copy "${CE_COVER_ARGS[@]}" -map_metadata 1 -map_chapters 1 \
         -metadata:s:v:0 DURATION= ${lang:+-metadata:s:v:0 "language=$lang"} ${title:+-metadata:s:v:0 "title=$title"} \
         ${2:+-metadata "MKV_SHRINK=$2"} "${CE_JOIN_ARGS[@]}" -max_muxing_queue_size 4096 -max_interleave_delta 0 -f matroska "$out"
 }

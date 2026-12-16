@@ -30,6 +30,7 @@ fixture() {
             hdr10) fx_hdr10 "$CACHE" >/dev/null ;;
             hdr10-nomaster) fx_hdr10 "$CACHE" nomaster >/dev/null ;;
             hdr-ffv1) fx_hdr_ffv1 "$CACHE" >/dev/null ;;
+            cover) fx_cover "$CACHE" >/dev/null ;;
         esac || { echo "cannot build fixture $f" >&2; exit 2; }
         cp -- "$CACHE/$f.mkv" "$W/"
     done
@@ -140,6 +141,27 @@ t_drop_dynamic_needs_hdr() {
     shrink --drop-dynamic -n "$W/sdr.mkv"
     assert_fail "--drop-dynamic alone: fails" test "$RC" -eq 0
     assert_contains "$LOG" "--drop-dynamic needs --hdr" "--drop-dynamic alone: said why"
+}
+
+# covers FILE: "filename mimetype" of each cover picture, and the number of
+# real video tracks, as mkvmerge sees them.
+covers() {
+    ffprobe -v error -show_streams -of json -- "$1" |
+        jq -r '.streams[] | select(.disposition.attached_pic == 1) | "\(.tags.filename) \(.tags.mimetype)"'
+    mkvmerge -J "$1" | jq -r '"video tracks: \([.tracks[] | select(.type == "video")] | length)"'
+}
+
+t_cover() {
+    fixture cover
+    local want
+    want=$(covers "$W/cover.mkv")
+    shrink --block-seconds 5 "$W/cover.mkv"
+    assert_eq 0 "$RC" "cover: exit 0"
+    assert_eq "$want" "$(covers "$W/cover.mkv")" "cover: poster still an attachment, one video track"
+    cp -- "$CACHE/cover.mkv" "$W/fixed.mkv"
+    shrink --crf 30 "$W/fixed.mkv"
+    assert_eq 0 "$RC" "cover --crf: exit 0"
+    assert_eq "$want" "$(covers "$W/fixed.mkv")" "cover --crf: poster still an attachment, one video track"
 }
 
 t_orphan_chunks() {

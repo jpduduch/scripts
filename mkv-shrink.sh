@@ -245,6 +245,9 @@ if [ -z "${MKV_SHRINK_INHIBITED:-}" ] && [ "$DRY_RUN" = no ] && command -v syste
 fi
 
 LOGDIR=$(mktemp -d -t mkv-shrink.XXXXXX) || die "cannot make a temporary folder"
+# Temporary files of the libraries (the scoring logs) go in it too, so an
+# interrupted run leaves none behind.
+export TMPDIR=$LOGDIR
 CURRENT_TMP=""
 trap 'rm -rf -- "$LOGDIR"' EXIT
 on_interrupt() {

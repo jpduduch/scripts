@@ -2,11 +2,10 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-> **Status 2026-12-17: not started.**
->
-> **Run this on the Fedora PC with the NVIDIA GPU.** It was written on a MacBook
-> that cannot run any of it. Nothing here has been run yet. The user starts it by
-> telling the agent in a Fedora session.
+> **Status 2026-12-17: Task 1 done (CPU baseline, below); Tasks 2–3 running
+> on the Fedora PC.** The user approved going on past the gate and, if the GPU
+> passes D8 and saves at least 18% per episode, changing the script (see
+> Results, "Decisions taken while running").
 
 **Goal:** Find out, with numbers, whether measuring mkv-shrink's blocks on the GPU would save enough time to be worth changing the script. The plan ends at a decision the user makes, **not** at a change to `mkv-shrink.sh`.
 
@@ -202,4 +201,84 @@ Copy each to the internal disk first. Use originals, never files already carryin
 
 ## Results
 
-_(Filled in on the Fedora PC.)_
+### Decisions taken while running (2026-12-17, with the user)
+
+- **Test media.** The library has no live-action series: M1 and M2 are both
+  the Demon Slayer S01E01 "Cruelty" original (1080p SDR H.264, 23:42, no
+  `MKV_SHRINK` tag), 5 blocks chosen from a contact sheet: 0:00 fog and sky
+  gradients, 4:10 calm village dialogue, 5:40 dark night interior, 16:40 sword
+  fight in snow (busy), 18:40 red-gradient flashback. M3: `BR2049-30min
+  (original).mkv` (3840×2160 HEVC 10-bit PQ, Dolby Vision base layer), blocks
+  14:06, 5:05, 6:04. All in `temp/` on the internal NVMe; outputs in
+  `temp/bench/`.
+- **`cpu-cambi` measures CAMBI as `ce_score` does**: SDR on the
+  `format=yuv420p` frames (not `yuv420p10le` as Task 1 says), HDR on
+  `yuv420p10le` with `eotf=pq`. Otherwise `hybrid` would not leave banding
+  unchanged by construction (D8).
+- **Gate (Step 6).** Measuring is 73% of the projected time (above 60%), but
+  `cpu-cambi` alone is 55% of `cpu-both`, which by the letter of the gate is a
+  stop. Its time includes decoding both sides, which every mode pays: the
+  decode floor below shows CAMBI's own share is ~4–5 s of ~24. The ceiling
+  for `hybrid` was ~30% of an episode, over the 25% bar, so the user chose to
+  go on to Tasks 2–3.
+- **The user's idea: search with VMAF, check CAMBI only on the candidate.**
+  `ce_search` picks the highest CQ that passes all three limits, scoring CAMBI
+  on every try. With pass/fail monotonic in CQ (the search already assumes
+  it), the same CQ comes out if the tries score VMAF only and CAMBI is scored
+  on the original (for its limit) and on the chosen candidate, stepping down
+  one CQ while CAMBI fails. In every CPU baseline line CAMBI was far under its
+  limit (4; at most 3.44, the BR2049 14:06 block at CQ 28): the worst 2 s of
+  VMAF decided every failure. On the CPU this saves little (VMAF alone 21.8 s
+  vs both 23.9 s); with VMAF on the GPU it removes CAMBI from most measures.
+- **The user's go-ahead for the script (2026-12-17):** if the GPU passes D8
+  and the projected time per 24-min SDR episode drops by at least 18%, change
+  the script; the GPU ffmpeg used only when present and working, the CPU path
+  unchanged otherwise; HDR stays on the CPU until the 4K blocks pass D8.
+
+### System
+
+| | |
+| --- | --- |
+| Machine | laptop, Intel Core i7-10750H (6 cores, 12 threads), Fedora 44, kernel 7.3.9 |
+| GPU | NVIDIA GeForce GTX 1650 Ti, 4 GiB (Turing, sm_75); driver 620.85.02, CUDA 13.5 (driver) |
+| System ffmpeg | 8.1.4 (RPM Fusion `ffmpeg-8.1.4-1.fc44`), `hevc_nvenc` + `libvmaf` |
+| System libvmaf | 3.0.0 (Fedora `libvmaf-3.0.0-5.fc44`; not v3.2.x as assumed above) |
+| CUDA Toolkit | 13.5 (`cuda-nvcc-13-5` 13.5.79 from NVIDIA's fedora44 repo, installed once with `--repofrompath`, the repo not added); `nvcc` accepts Fedora's GCC 16 |
+
+### Task 1: CPU baseline
+
+Seconds per 60 s block (1439 frames, 480 scored), mean over the CQs 16, 20,
+24, 28 (and self for the scoring modes), each the second of two runs; every
+run's scores were the same twice (`same_both_runs` = `yes` on all 120 scoring
+lines). `floor`: both sides decoded, cut and prepared as for scoring, no
+libvmaf, mean of self and CQ 20 (`temp/bench/floor.tsv`).
+
+| Block | encode | cpu-vmaf | cpu-cambi | cpu-both | floor |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| DS 0:00 | 15.5 | 23.8 | 14.9 | 26.2 | 8.5 |
+| DS 4:10 | 9.3 | 21.6 | 11.8 | 22.8 | 7.6 |
+| DS 5:40 | 8.7 | 20.7 | 12.6 | 23.2 | 8.0 |
+| DS 16:40 | 14.0 | 21.9 | 13.5 | 24.0 | 9.3 |
+| DS 18:40 | 11.9 | 21.2 | 13.3 | 23.5 | 8.8 |
+| **SDR mean** | **11.9** | **21.8** | **13.2** | **23.9** | **8.4** |
+| BR 14:06 (HDR) | 34.3 | 91.6 | 58.8 | 99.2 | 30.4 |
+| BR 5:05 (HDR) | 39.6 | 103.9 | 69.1 | 101.8 | 41.9 |
+| BR 6:04 (HDR) | 37.1 | 99.4 | 62.8 | 98.5 | 37.2 |
+| **HDR mean** | **37.0** | **98.3** | **63.6** | **99.8** | **36.5** |
+
+(DS 5:40 was run again: its first run overlapped a `dnf install` and its
+`cpu-both` lines were 3–6 s slow; the first run is kept in
+`temp/bench/cpu-ds-5m40.disturbed`.)
+
+**Projection per 24-min SDR episode**, `24 × (3 × encode + 4 × both)`:
+24 × (35.7 + 95.6) = **3151 s ≈ 52.5 min**, of which measuring is **73%**
+(the user's "~1 h" includes the scan, join and checks). The bar of 18% less
+is ≈ 43 min: a measure must fall from 23.9 s to ≈ 16 s on average.
+
+What the GPU can take: VMAF and CAMBI run side by side today (both 23.9 s vs
+VMAF alone 21.8 s). With VMAF on the GPU, a measure cannot beat the CPU's
+CAMBI with its decoding (13.2 s), so `hybrid` is at best ≈ 13–14 s: ≈ 36 min
+an episode (−32%). A try that scores VMAF only on the GPU cannot beat the
+decode floor (8.4 s). 4K HDR: VMAF is nearly all of `cpu-both`, CAMBI alone
+64 s, the floor 37 s (decoding 4K HEVC on the CPU and the PU21 filter).
+

@@ -26,13 +26,15 @@
 #                             pass as VMAF, on the prepared frames. pq: CAMBI
 #                             is measured in a second pass, on the untouched
 #                             10-bit frames, with the PQ curve
+#   CE_FFMPEG (optional)      the ffmpeg ce_score measures with (default:
+#                             the one in PATH)
 
 CE_SCDET_THRESHOLD=10
 # Seeking a hair before a frame's timestamp lands exactly on that frame.
 CE_EPS=0.010
 CE_STRETCH_SECONDS=2
 [ -n "${CE_JOIN_ARGS+x}" ] || CE_JOIN_ARGS=()
-: "${CE_SCORE_PREP:=format=yuv420p}" "${CE_CAMBI_EOTF:=}"
+: "${CE_SCORE_PREP:=format=yuv420p}" "${CE_CAMBI_EOTF:=}" "${CE_FFMPEG:=ffmpeg}"
 
 # ce_dir_for SRC [PARENT]: the work folder ce_open uses for SRC (in PARENT,
 # else beside SRC).
@@ -152,6 +154,16 @@ ce_block() {
     fi
 }
 
+# _ce_merge_cambi VLOG CLOG: CLOG's CAMBI scores added to the VMAF log VLOG
+# (in place). libvmaf 3.2 names CAMBI with the PQ curve cambi_eotf_pq, 3.0
+# cambi: either is taken, and written as cambi.
+_ce_merge_cambi() {
+    jq --slurpfile c "$2" 'def cam: to_entries | map(select(.key | startswith("cambi"))) | .[0].value;
+        .pooled_metrics.cambi = ($c[0].pooled_metrics | cam)
+        | .frames |= [range(length) as $i | .[$i] | .metrics.cambi = ($c[0].frames[$i].metrics | cam)]' \
+        "$1" >"$1.m" && mv -- "$1.m" "$1"
+}
+
 # ce_score DIST JSON: VMAF and CAMBI of DIST (a file, or "" for the original
 # itself) against the current block, one frame in CE_MEASURE_EVERY. Both sides
 # are cut to the block's frames and renumbered by frame index, so frames pair up
@@ -169,21 +181,18 @@ ce_score() {
     cut="trim=end_frame=$CE_LEN,setpts=N/FRAME_RATE/TB"
     if [ -z "$CE_CAMBI_EOTF" ]; then
         graph="[0:v]$cut,$CE_SCORE_PREP[d];[1:v]$cut,$CE_SCORE_PREP[r];[d][r]libvmaf=${model}n_threads=$THREADS:n_subsample=$CE_MEASURE_EVERY:feature=name=cambi:log_fmt=json:log_path=$vlog"
-        quiet ffmpeg -nostdin -v error "${d_in[@]}" "${CE_IN[@]}" -lavfi "$graph" \
+        quiet "$CE_FFMPEG" -nostdin -v error "${d_in[@]}" "${CE_IN[@]}" -lavfi "$graph" \
             -f null - || { rm -f -- "$vlog"; return 1; }
     else
         # VMAF on the prepared frames; CAMBI (alone: no model) on the 10-bit
         # frames as they are, with the given transfer curve.
         clog=$(mktemp "${vlog%/*}/ce-cambi.XXXXXX") || { rm -f -- "$vlog"; return 1; }
         graph="[0:v]$cut,split[d0][d1];[1:v]$cut,split[r0][r1];[d0]$CE_SCORE_PREP[d];[r0]$CE_SCORE_PREP[r];[d][r]libvmaf=${model}n_threads=$THREADS:n_subsample=$CE_MEASURE_EVERY:log_fmt=json:log_path=$vlog[o1];[d1]format=yuv420p10le[dc];[r1]format=yuv420p10le[rc];[dc][rc]libvmaf=model='':n_threads=$THREADS:n_subsample=$CE_MEASURE_EVERY:feature='name=cambi\\:eotf=$CE_CAMBI_EOTF':log_fmt=json:log_path=$clog[o2]"
-        if ! quiet ffmpeg -nostdin -v error "${d_in[@]}" "${CE_IN[@]}" -lavfi "$graph" \
-            -map '[o1]' -map '[o2]' -f null - ||
-            ! jq --slurpfile c "$clog" '.pooled_metrics.cambi = $c[0].pooled_metrics.cambi
-                | .frames |= [range(length) as $i | .[$i] | .metrics.cambi = $c[0].frames[$i].metrics.cambi]' \
-                "$vlog" >"$vlog.m"; then
+        if ! quiet "$CE_FFMPEG" -nostdin -v error "${d_in[@]}" "${CE_IN[@]}" -lavfi "$graph" \
+            -map '[o1]' -map '[o2]' -f null - || ! _ce_merge_cambi "$vlog" "$clog"; then
             rm -f -- "$vlog" "$vlog.m" "$clog"; return 1
         fi
-        mv -- "$vlog.m" "$vlog"; rm -f -- "$clog"
+        rm -f -- "$clog"
     fi
     mv -- "$vlog" "$json.tmp" || { rm -f -- "$vlog"; return 1; }
     # Every frame of the block must have been compared, no more, no fewer.

@@ -104,11 +104,11 @@ hdr_pu21_prep() {
         "st(0,pow(clip((val-64)/876,0,1),1/$m2));st(1,clip(10000*pow(max(ld(0)-$c1,0)/($c2-$c3*ld(0)),1/$m1),0.005,$HDR_PEAK));st(2,pow(ld(1),$p4));clip(round(1023*$p7*(pow(($p1+$p2*ld(2))/(1+$p3*ld(2)),$p5)-$p6)/$peak_pu),0,1023)"
 }
 
-# hdr_cambi_supported: 0 when this ffmpeg's libvmaf measures banding with
-# the PQ curve (CAMBI's eotf=pq option, libvmaf 3.0+).
+# hdr_cambi_supported [FFMPEG]: 0 when FFMPEG's (default: the one in PATH)
+# libvmaf measures banding with the PQ curve (CAMBI's eotf=pq option, libvmaf 3.0+).
 hdr_cambi_supported() {
     # (CAMBI refuses frames much smaller than this.)
-    ffmpeg -nostdin -v error -f lavfi -i color=gray:s=320x240:d=0.04,format=yuv420p10le \
+    "${1:-ffmpeg}" -nostdin -v error -f lavfi -i color=gray:s=320x240:d=0.04,format=yuv420p10le \
         -f lavfi -i color=gray:s=320x240:d=0.04,format=yuv420p10le \
         -lavfi "[0:v][1:v]libvmaf=feature='name=cambi\\:eotf=pq'" -f null - >/dev/null 2>&1
 }

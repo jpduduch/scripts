@@ -56,6 +56,34 @@ t_sdr_baseline() {
     assert_eq "$SDR_BASELINE_QS" "$qs" "SDR CQs unchanged"
 }
 
+t_measure_ffmpeg() {
+    # The newer ffmpeg (libvmaf 3.2) measures by default when it is there;
+    # --system-measure, or one that does not work, measure with the system's.
+    # The CQs come out the same.
+    local m=${MKV_SHRINK_MEASURE_FFMPEG:-$HOME/.local/opt/vmaf-gpu/bin/ffmpeg} run qs=()
+    [ -x "$m" ] || { echo "    skipped: no $m"; return 0; }
+    for run in default system broken; do
+        mkdir "$W/$run"
+        fx_sdr "$CACHE" >/dev/null && fx_hdr10 "$CACHE" >/dev/null && cp -- "$CACHE/sdr.mkv" "$CACHE/hdr10.mkv" "$W/$run/"
+        case $run in
+            default) shrink --hdr --block-seconds 5 "$W/$run" ;;
+            system) shrink --hdr --block-seconds 5 --system-measure "$W/$run" ;;
+            broken) MKV_SHRINK_MEASURE_FFMPEG=/bin/false shrink --hdr --block-seconds 5 "$W/$run" ;;
+        esac
+        assert_eq 0 "$RC" "measure $run: exit 0"
+        case $run in
+            default) assert_contains "$LOG" "measured with $m" "measure default: with the newer ffmpeg" ;;
+            system) assert_eq 0 "$(grep -c 'measured with' "$W/log")" "measure system: with the system ffmpeg" ;;
+            broken) assert_contains "$LOG" "warning: /bin/false does not work here" "measure broken: warned" ;;
+        esac
+        assert_eq "$SDR_BASELINE_QS" "$(qs_of "$W/$run/sdr.mkv")" "measure $run: SDR CQs unchanged"
+        qs+=("$(qs_of "$W/$run/hdr10.mkv")")
+    done
+    echo "    HDR CQ per block: ${qs[*]}"
+    assert_eq "${qs[1]}" "${qs[0]}" "measure: HDR CQs the same with the newer ffmpeg"
+    assert_eq "${qs[1]}" "${qs[2]}" "measure: HDR CQs the same after the fallback"
+}
+
 t_default_blocks() {
     fixture sdr
     shrink -n "$W/sdr.mkv"

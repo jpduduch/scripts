@@ -4,9 +4,9 @@
 
 > **Status 2026-12-18: done.** Tasks 1–4 ran; conclusion at the top of
 > Results. The GPU passed D8 but is no faster than the new build's CPU
-> libvmaf; under the user's go-ahead (≥18% per episode, D8 passed),
-> `mkv-shrink.sh` now measures with the new build on the CPU (−28% per SDR
-> episode). D7 was overridden by that go-ahead.
+> libvmaf. The script measured with the new build for a day (1c3958c); the
+> user then chose the system ffmpeg only (reverted, see the conclusion): the
+> speed-up comes with Fedora 45's libvmaf 3.2.1.
 
 **Goal:** Find out, with numbers, whether measuring mkv-shrink's blocks on the GPU would save enough time to be worth changing the script. The plan ends at a decision the user makes, **not** at a change to `mkv-shrink.sh`.
 
@@ -233,7 +233,16 @@ ffmpeg is not part of the settings key: block work and verdicts from earlier
 runs stay valid (the scores are the same). No GPU code went into the script:
 `hybrid` would be slower than what went in. Test: `t_measure_ffmpeg`.
 
-**Left to the user:**
+**The user's decision (2026-12-18): the system ffmpeg only.** Versions stay
+in Fedora's hands; the user upgrades to Fedora 45 (libvmaf 3.2.1, ffmpeg
+9.0), which has most of the speed-ups (batch threading, motion v2, CAMBI and
+ADM AVX2; the master-only ones are the CAMBI row pipeline and motion on
+16-bit lanes). The `mkv-shrink.sh` part of 1c3958c (`--system-measure`,
+`MKV_SHRINK_MEASURE_FFMPEG`, `t_measure_ffmpeg`) was reverted; kept: the
+`cambi_eotf_pq` fix (needed with Fedora 45's libvmaf) and `CE_FFMPEG`
+(default `ffmpeg`, used by `bench-measure.sh`).
+
+**Left to the user (before the decision above):**
 - Keep the change (commits not pushed). The build is from git master at the
   commits in Task 2, not a release: it does not update with the system, and a
   rebuild should be checked with `bench-measure.sh`'s `compare` before use.

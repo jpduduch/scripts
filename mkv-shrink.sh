@@ -85,12 +85,6 @@ DURATION_TOLERANCE=${MKV_SHRINK_DURATION_TOLERANCE:-2}   # seconds; the tests se
 MAX_AV_SKEW=5          # seconds; see av_skew
 TAG_VERSION=2
 THREADS=$(nproc 2>/dev/null || echo 4)
-# A newer ffmpeg + libvmaf (3.2), built apart from the system's (see
-# docs/superpowers/plans/2026-12-17-gpu-vmaf-experiment.md): when it is there
-# and works, the blocks are measured with it: the same scores in about 40%
-# less time. Encoding stays with the system ffmpeg.
-MEASURE_FFMPEG=${MKV_SHRINK_MEASURE_FFMPEG:-$HOME/.local/opt/vmaf-gpu/bin/ffmpeg}
-SYSTEM_MEASURE=no      # --system-measure: yes
 # Free space kept beyond what a file's work needs (bytes).
 SPACE_MARGIN=${MKV_SHRINK_SPACE_MARGIN:-$((2 << 30))}
 
@@ -116,8 +110,7 @@ the next run; an interrupted file resumes at its block, and a file the
 analysis leaves alone is remembered (.NAME.chunks/verdict), so later runs with
 the same settings skip it at once. The run ends with the skipped files,
 grouped by why. Made to run
-unattended: roughly an hour a 24-minute 1080p episode, most of it measuring
-(~40 minutes with the newer build, see --system-measure).
+unattended: roughly an hour a 24-minute 1080p episode, most of it measuring.
 
 Quality limits:
   --max-loss N       VMAF points each block may lose on average, against
@@ -134,11 +127,6 @@ Measuring:
   --block-seconds N  target block length (default $BLOCK_SECONDS)
   --measure-every N  score one frame in N (default $MEASURE_EVERY; 1 is exact
                      and ~1.5x slower)
-  --system-measure   measure with the system ffmpeg even when the newer
-                     build at MKV_SHRINK_MEASURE_FFMPEG (default
-                     ~/.local/opt/vmaf-gpu/bin/ffmpeg) is there: that one,
-                     with libvmaf 3.2, gives the same scores in about 40%
-                     less time, and is used by default when it works
 
 Encoder:
   --x265             encode with x265 on the CPU instead of NVENC on the
@@ -205,7 +193,6 @@ while [ $# -gt 0 ]; do
         --x265) ENCODER=x265 ;;
         --hdr) HDR=yes ;;
         --drop-dynamic) DROP_DYNAMIC=yes ;;
-        --system-measure) SYSTEM_MEASURE=yes ;;
         -r|--recursive) RECURSIVE=yes ;;
         -n|--dry-run) DRY_RUN=yes ;;
         -h|--help) usage; exit 0 ;;
@@ -238,22 +225,7 @@ if [ "$ENCODER" = nvenc ]; then
 else
     [[ $(ffmpeg -hide_banner -encoders 2>/dev/null) == *libx265* ]] || die "this ffmpeg has no libx265"
 fi
-# measure_ffmpeg_works FFMPEG: 0 when FFMPEG's libvmaf scores VMAF with
-# CAMBI (CAMBI refuses frames much smaller than these).
-measure_ffmpeg_works() {
-    "$1" -nostdin -v error -f lavfi -i color=gray:s=320x240:d=0.2,format=yuv420p \
-        -f lavfi -i color=gray:s=320x240:d=0.2,format=yuv420p \
-        -lavfi "[0:v][1:v]libvmaf=feature=name=cambi" -f null - >/dev/null 2>&1
-}
-CE_FFMPEG=ffmpeg MEASURE_NOTE=""
-if [ "$MODE" = analysis ] && [ "$SYSTEM_MEASURE" = no ] && [ -x "$MEASURE_FFMPEG" ]; then
-    if measure_ffmpeg_works "$MEASURE_FFMPEG"; then
-        CE_FFMPEG=$MEASURE_FFMPEG MEASURE_NOTE="; measured with $MEASURE_FFMPEG"
-    else
-        log "warning: $MEASURE_FFMPEG does not work here; measuring with the system ffmpeg"
-    fi
-fi
-if [ "$MODE" = analysis ] && [[ $("$CE_FFMPEG" -hide_banner -filters 2>/dev/null) != *libvmaf* ]]; then
+if [ "$MODE" = analysis ] && [[ $(ffmpeg -hide_banner -filters 2>/dev/null) != *libvmaf* ]]; then
     die "this ffmpeg has no libvmaf, needed for the analysis; --crf or --kbps skip it"
 fi
 
@@ -261,7 +233,7 @@ fi
 . "$SCRIPT_DIR/lib/hdr.sh"
 if [ "$HDR" = yes ]; then
     command -v mkvpropedit >/dev/null || die "--hdr needs mkvpropedit to write the HDR metadata (sudo dnf install mkvtoolnix)"
-    if [ "$MODE" = analysis ] && ! hdr_cambi_supported "$CE_FFMPEG"; then
+    if [ "$MODE" = analysis ] && ! hdr_cambi_supported; then
         die "--hdr needs a libvmaf whose CAMBI takes eotf=pq (libvmaf 3.0+) to measure HDR banding"
     fi
 fi
@@ -491,7 +463,7 @@ analyse() {
         return 2
     fi
     dyn_prepare "$src" "$CE_DIR" "$(ce_frame_count)" || return 1
-    log "  searching $CE_QNAME $Q_MIN-$Q_MAX ($ENC_TITLE): loss <= $MAX_LOSS, worst 2 s <= $MAX_LOW_LOSS, banding <= $CAMBI_MAX; 1 frame in $MEASURE_EVERY$MEASURE_NOTE"
+    log "  searching $CE_QNAME $Q_MIN-$Q_MAX ($ENC_TITLE): loss <= $MAX_LOSS, worst 2 s <= $MAX_LOW_LOSS, banding <= $CAMBI_MAX; 1 frame in $MEASURE_EVERY"
     for ((i = 0; i < n; i++)); do
         ce_block "$i"
         q=$(ce_chosen "$i")

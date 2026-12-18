@@ -34,8 +34,10 @@
 #      then one: usually three tries a block.
 #   3. The chosen block encodes are joined (they are the result: no encode
 #      again) with every other stream of the original.
-#   4. Left alone: a block nothing passes, or a total that saves less than
-#      --min-saving percent.
+#      A block may come out bigger than the same stretch of the original
+#      (grain is costly to keep); only the total counts.
+#   4. Left alone: a block nothing passes, even at CQ 4 (x265: CRF 6), or a
+#      total that saves less than --min-saving percent.
 # --crf N or --kbps N skip all that and encode the whole file at one setting.
 #
 # Then, for every file:
@@ -320,12 +322,18 @@ NVENC_OPTS=(-preset p7 -tune hq -rc vbr -multipass fullres -spatial-aq 1
 # gives dark, flat areas more bits.
 X265_OPTS=(-preset "$PRESET" -pix_fmt yuv420p10le -x265-params "log-level=error:no-sao=1:deblock=-1,-1:aq-mode=3")
 
+# Q_MIN is low on purpose: a block that passes only below the usual range
+# (fine grain in a dark shot: one passed at NVENC CQ 9, ~58 Mb/s, against a
+# 35 Mb/s original) gets the bits it needs, and the file's total decides
+# (--min-saving). Blocks that pass higher never get there: the search moves
+# down from the previous block's setting only while it fails. NVENC's CQ 0
+# means "the encoder chooses", not best.
 if [ "$ENCODER" = nvenc ]; then
     CE_ENC_CODEC=hevc_nvenc CE_ENC_OPTS=("${NVENC_OPTS[@]}") CE_QNAME=CQ BASE_TITLE="NVENC (GPU)"
-    Q_MIN=10 Q_MAX=32 Q_START=20
+    Q_MIN=4 Q_MAX=32 Q_START=20
 else
     CE_ENC_CODEC=libx265 CE_ENC_OPTS=("${X265_OPTS[@]}") CE_QNAME=CRF BASE_TITLE="x265 $PRESET"
-    Q_MIN=12 Q_MAX=30 Q_START=18
+    Q_MIN=6 Q_MAX=30 Q_START=18
 fi
 ENC_TITLE=$BASE_TITLE
 # ce_quality_args Q: the constant-quality setting Q for the encoder in use.

@@ -250,7 +250,7 @@ t_verdict_limits() {
     fixture sdr
     shrink --block-seconds 5 --max-loss 0.0001 "$W/sdr.mkv"
     assert_eq 0 "$RC" "limits verdict: exit 0"
-    assert_contains "$LOG" "fails the limits even at CQ" "limits verdict: skipped"
+    assert_contains "$LOG" "fails the limits even at CQ 4" "limits verdict: skipped at the floor"
     assert_ok "limits verdict: only key and verdict kept" only_verdict "$W/.sdr.chunks"
     shrink --block-seconds 5 --max-loss 0.0001 "$W/sdr.mkv"
     assert_contains "$LOG" "found by an earlier run" "limits verdict: rerun uses it"
@@ -259,6 +259,20 @@ t_verdict_limits() {
     assert_eq 0 "$RC" "limits verdict: other settings exit 0"
     assert_contains "$LOG" "encoded 1" "limits verdict: other settings analyse again"
     assert_eq "$SDR_BASELINE_QS" "$(qs_of "$W/sdr.mkv")" "limits verdict: same CQs"
+}
+
+# A block that fails at CQ 10 but passes below it is kept, not the file
+# skipped. One 20 s block; loss <= 0.0012 fails at CQ 10 (0.0017) and passes
+# at CQ 8 and 9 (0.0008, 0.0007), measured on the GTX 1650 Ti. At CQ 9 the
+# 360p clip comes out bigger than itself, so the run ends at the size check:
+# what is tested is the choice, logged before the join.
+t_below_cq10() {
+    fixture sdr
+    shrink --block-seconds 20 --max-loss 0.0012 "$W/sdr.mkv"
+    assert_contains "$LOG" "CQ 10: VMAF loss" "below CQ 10: CQ 10 tried"
+    assert_contains "$LOG" "block 1/1 -> CQ 9," "below CQ 10: CQ 9 chosen"
+    assert_contains "$LOG" "joining 1 blocks" "below CQ 10: the block is joined"
+    assert_fail "below CQ 10: not skipped" grep -q "fails the limits" "$W/log"
 }
 
 # Dynamic metadata (Dolby Vision, HDR10+) needs dovi_tool and hdr10plus_tool.

@@ -2,10 +2,11 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-> **Status 2026-12-17: Task 1 done (CPU baseline, below); Tasks 2–3 running
-> on the Fedora PC.** The user approved going on past the gate and, if the GPU
-> passes D8 and saves at least 18% per episode, changing the script (see
-> Results, "Decisions taken while running").
+> **Status 2026-12-18: done.** Tasks 1–4 ran; conclusion at the top of
+> Results. The GPU passed D8 but is no faster than the new build's CPU
+> libvmaf; under the user's go-ahead (≥18% per episode, D8 passed),
+> `mkv-shrink.sh` now measures with the new build on the CPU (−28% per SDR
+> episode). D7 was overridden by that go-ahead.
 
 **Goal:** Find out, with numbers, whether measuring mkv-shrink's blocks on the GPU would save enough time to be worth changing the script. The plan ends at a decision the user makes, **not** at a change to `mkv-shrink.sh`.
 
@@ -56,7 +57,7 @@
 **Interfaces:**
 - Produces: `lib/tests/bench-measure.sh [--hdr] [-t SECONDS] [--cq N[,N...]] [-o OUTDIR] SRC START_SECONDS`. Environment: `FFMPEG_ENC` (default `ffmpeg`, must have `hevc_nvenc`), `FFMPEG_SCORE` (default `ffmpeg`), `MODES` (default `encode cpu-vmaf cpu-cambi cpu-both`), `EVERY` (default 3). Defaults: `-t 60`, `--cq 16,20,24,28` (across `Q_MIN 10`..`Q_MAX 32`, so D8 is checked where the search really lands), `-o` a new folder under `${TMPDIR:-/tmp}`. Writes `OUTDIR/enc.q<N>.mkv`, per scoring mode and run `OUTDIR/<mode>.self.run<1|2>.json` (the original against itself) and `OUTDIR/<mode>.q<N>.run<1|2>.json`, and appends to `OUTDIR/results.tsv` one line per mode and CQ: `mode cq seconds(2nd run) frames vmaf_mean cambi_mean loss stretch same_both_runs(yes|no)` (`cq` = `self` and `loss`/`stretch` = `-` on the self line).
 
-- [ ] **Step 1: Write the script**
+- [x] **Step 1: Write the script**
 
   Block selection like `ce_block`/`ce_score` (`lib/chunk-encode.sh`): input `-ss START -i SRC` (no `-ss` when START is 0), `LEN` = round(SECONDS × fps from ffprobe's `r_frame_rate`), cut on both sides with `trim=end_frame=LEN,setpts=N/FRAME_RATE/TB`. Model chosen by the source height as in the script. Time each command with `date +%s.%N` around it; run each scoring mode twice.
 
@@ -71,7 +72,7 @@
 
   `loss` and `stretch` exactly as `ce_try` computes them (`lib/chunk-encode.sh`, `ce_try`): `loss` = self pooled VMAF mean − the encode's; `stretch` = the worst mean, over windows of `w = int(fps × 2 / EVERY + 0.5)` frames (at least 1, `CE_STRETCH_SECONDS=2`), of the per-frame self − encode VMAF. For `cpu-both`, the self run is `ce_score "" JSON`, as `ce_self` does.
 
-- [ ] **Step 2: Smoke test on a fixture**
+- [x] **Step 2: Smoke test on a fixture**
 
   ```bash
   . lib/tests/fixtures.sh; d=$(mktemp -d); fx_sdr "$d"; fx_hdr10 "$d"
@@ -81,11 +82,11 @@
   ```
   Expected: an `encode` line per CQ, and per scoring mode a `self` line plus one per CQ; frames = `ceil(LEN/3)` on every scoring line, `same_both_runs` = `yes`, and `cpu-both` VMAF equal to `cpu-vmaf` VMAF (same filters).
 
-- [ ] **Step 3: The frame-count check**
+- [x] **Step 3: The frame-count check**
 
   The script exits non-zero, naming the mode, when a JSON's `.frames | length` differs from `ceil(LEN / EVERY)`. Check: `EVERY=1 lib/tests/bench-measure.sh -t 8 …` on `sdr.mkv` → frames = LEN on every scoring line.
 
-- [ ] **Step 4: Shellcheck and commit**
+- [x] **Step 4: Shellcheck and commit**
 
   Run `shellcheck lib/tests/bench-measure.sh` (clean, or only the warnings `mkv-shrink.sh` already tolerates).
   ```bash
@@ -93,11 +94,11 @@
   git commit -m "feat(bench): time one mkv-shrink block's encode and measuring, mode by mode"
   ```
 
-- [ ] **Step 5: CPU baseline on real media**
+- [x] **Step 5: CPU baseline on real media**
 
   On every block of the **Test media** list below, run `lib/tests/bench-measure.sh` (add `--hdr` for the HDR film). Put in **Results**: the system info from Global Constraints and, per block, encode / VMAF / CAMBI / both seconds. Then the projection per 24-min SDR episode: `24 × (3 × encode + 4 × both)` (each block: the original scored against itself plus ~3 tries) and the share of it that is measuring.
 
-- [ ] **Step 6: Gate**
+- [x] **Step 6: Gate**
 
   If measuring (`cpu-both`) is under ~60% of the projected time, or `cpu-cambi` alone is most of `cpu-both` (then CAMBI, which stays on the CPU, is the bottleneck), stop here: write the conclusion in **Results**, commit (`docs(plan): GPU measuring experiment, CPU baseline`), and report to the user. Otherwise go on to Task 2.
 
@@ -109,15 +110,15 @@
 **Interfaces:**
 - Produces: `~/.local/opt/vmaf-gpu/bin/ffmpeg` with the filters `libvmaf` and `libvmaf_cuda`, linked to `~/.local/opt/vmaf-gpu/lib64/libvmaf.so*`. Task 3 uses it as `FFMPEG_SCORE`.
 
-- [ ] **Step 1: Dependencies**
+- [x] **Step 1: Dependencies**
 
   `sudo dnf install git gcc gcc-c++ meson ninja-build nasm pkgconf xxd zimg-devel nv-codec-headers` (`nv-codec-headers` from RPM Fusion; if it is missing, build it: `git clone https://git.videolan.org/git/ffmpeg/nv-codec-headers.git && make -C nv-codec-headers install PREFIX=$HOME/.local/opt/vmaf-gpu`). The CUDA Toolkit (`nvcc`, CUDA ≥ 11) from NVIDIA's repository for this Fedora release. Check: `nvcc --version`.
 
-- [ ] **Step 2: Know the gotcha before it bites**
+- [x] **Step 2: Know the gotcha before it bites**
 
   `nvcc` accepts only some host gcc versions, and Fedora's is often newer. If the build fails with an "unsupported GNU version" error, install an older gcc that this CUDA supports and pass it with `export NVCC_PREPEND_FLAGS='-ccbin /usr/bin/g++-NN'`. Write in **Results** what was needed.
 
-- [ ] **Step 3: libvmaf**
+- [x] **Step 3: libvmaf**
 
   ```bash
   PREFIX=$HOME/.local/opt/vmaf-gpu
@@ -127,7 +128,7 @@
   ```
   Record the commit.
 
-- [ ] **Step 4: ffmpeg**
+- [x] **Step 4: ffmpeg**
 
   ```bash
   git clone https://git.ffmpeg.org/ffmpeg.git ~/src/ffmpeg && cd ~/src/ffmpeg && git rev-parse HEAD
@@ -138,12 +139,12 @@
   ```
   Record the commit. (No encoders are needed here: the system ffmpeg encodes.)
 
-- [ ] **Step 5: The filters exist**
+- [x] **Step 5: The filters exist**
 
   Run: `$PREFIX/bin/ffmpeg -hide_banner -filters | grep -E ' libvmaf(_cuda)? '`
   Expected: both `libvmaf` and `libvmaf_cuda` listed.
 
-- [ ] **Step 6: Nothing leaks into the system**
+- [x] **Step 6: Nothing leaks into the system**
 
   Run: `ldd $PREFIX/bin/ffmpeg | grep vmaf` → a path under `$PREFIX`. Run: `which -a ffmpeg` → only `/usr/bin/ffmpeg`. Run: `ffmpeg -hide_banner -filters | grep -c libvmaf_cuda` → `0` (the system ffmpeg is unchanged).
 
@@ -157,17 +158,17 @@
 - Consumes: Task 1's script and `results.tsv` columns; Task 2's `~/.local/opt/vmaf-gpu/bin/ffmpeg`.
 - Produces: modes `gpu-vmaf`, `gpu-vmaf-nvdec`, `hybrid`, and per CQ a `compare A B` line appended to `results.tsv`: `compare A B cq max_abs_frame_diff mean_diff dloss dstretch verdict`, with `dloss = loss_B − loss_A`, `dstretch = stretch_B − stretch_A` and `verdict` = `same` (both under 0.01 in size), `stricter` (both ≥ −0.01, one ≥ 0.01) or `LOOSER` (either below −0.01). B is always the GPU side.
 
-- [ ] **Step 1: Add the GPU modes** (all with `-init_hw_device cuda=gpu -filter_hw_device gpu`, run through `$FFMPEG_SCORE`)
+- [x] **Step 1: Add the GPU modes** (all with `-init_hw_device cuda=gpu -filter_hw_device gpu`, run through `$FFMPEG_SCORE`)
   - `gpu-vmaf`: same prepared frames as `cpu-vmaf`, then `hwupload_cuda`, into `libvmaf_cuda` with the model, `n_subsample=EVERY`, `log_fmt=json`. If `libvmaf_cuda` rejects `n_subsample`, retry without it, mark the line `every=1`, and say so in **Results**.
   - `gpu-vmaf-nvdec` (SDR only; skipped with `--hdr`): `-hwaccel cuda -hwaccel_output_format cuda` on both inputs, the cut, then `scale_cuda=format=yuv420p` (NVIDIA's own example), into `libvmaf_cuda`.
   - `hybrid`: one command: `split` after the cut; one branch prepared + `hwupload_cuda` into `libvmaf_cuda` (VMAF), the other into CPU `libvmaf=model=''` with CAMBI exactly as `cpu-cambi`; the two JSONs merged like `ce_score` does for HDR. This is the candidate replacement for `cpu-both`.
   - `compare A B`: per CQ, from the `run2` JSONs (self and encode) of A and B, the largest per-frame `|vmaf_A − vmaf_B|`, the difference of the pooled means, and `dloss`/`dstretch`/`verdict` (D8). The script exits non-zero after printing if any verdict is `LOOSER`.
 
-- [ ] **Step 2: Run on the fixtures, then on the real blocks**
+- [x] **Step 2: Run on the fixtures, then on the real blocks**
 
   For every block of the **Test media**: `FFMPEG_SCORE=$HOME/.local/opt/vmaf-gpu/bin/ffmpeg MODES='cpu-vmaf gpu-vmaf gpu-vmaf-nvdec hybrid' lib/tests/bench-measure.sh -o <same OUTDIR as Task 1> …`, then `compare` for: `cpu-vmaf` (GPU build) vs `gpu-vmaf`, `cpu-vmaf` (system, Task 1) vs `cpu-vmaf` (GPU build), and `cpu-vmaf` vs `gpu-vmaf-nvdec`. Keep the Task 1 JSONs: write the GPU build's `cpu-vmaf` under a different OUTDIR so they do not overwrite each other.
 
-- [ ] **Step 3: Record and commit**
+- [x] **Step 3: Record and commit**
 
   In **Results**: per block, seconds for `cpu-both` vs `hybrid`, the compare lines, `same_both_runs` for every GPU mode, and the projection per 24-min SDR episode with `hybrid` in place of `cpu-both`. 4K HDR film: the same with `--hdr`.
   ```bash
@@ -180,13 +181,13 @@
 **Files:**
 - Modify: `README.md` (status snapshot row of this experiment; the "Files not covered above" row of `lib/tests/bench-measure.sh`)
 
-- [ ] **Step 1: Write the conclusion at the top of Results**, as numbers, against these suggested bars (the user decides; they are not rules):
+- [x] **Step 1: Write the conclusion at the top of Results**, as numbers, against these suggested bars (the user decides; they are not rules):
   - **Speed:** `hybrid` saves at least ~25% of the projected time per episode.
   - **Same or stricter (required, D8):** every `compare` of the GPU build's `cpu-vmaf` against `gpu-vmaf` and `hybrid` reads `same` or `stricter`. One `LOOSER` fails the experiment, whatever the speed. Report how much stricter: a stricter GPU makes bigger files than today (fewer CQ levels pass), so give the average `dloss` and `dstretch` in points.
   - **Repeatable:** `same_both_runs` = `yes` for every GPU mode (the script promises the same result every time).
   - **Every 3rd frame works** on the GPU.
-- [ ] **Step 2: Update the README** status snapshot ("Waiting: the user's decision on GPU measuring", with the headline numbers) and add `lib/tests/bench-measure.sh` to the files table.
-- [ ] **Step 3: Commit** (`docs(plan): GPU measuring experiment, conclusion`) and **ask the user** whether to plan the change to `lib/chunk-encode.sh`. Do not start it.
+- [x] **Step 2: Update the README** status snapshot ("Waiting: the user's decision on GPU measuring", with the headline numbers) and add `lib/tests/bench-measure.sh` to the files table.
+- [x] **Step 3: Commit** (`docs(plan): GPU measuring experiment, conclusion`) and **ask the user** whether to plan the change to `lib/chunk-encode.sh`. Do not start it.
 
 ## Test media
 
@@ -200,6 +201,47 @@ Copy each to the internal disk first. Use originals, never files already carryin
 | — | `lib/tests/fixtures.sh` `fx_sdr`, `fx_hdr10` | Seconds-long smoke tests of the script itself | whole file (`-t 8`) |
 
 ## Results
+
+### Conclusion (2026-12-18)
+
+**The GPU passes every bar but does not pay on this machine; the newer
+libvmaf does.** Against the bars of Task 4:
+
+- **Same or stricter (D8): yes, the same.** `gpu-vmaf` and `hybrid` read
+  `same` on all 32 compares each (SDR and 4K HDR), largest frame difference
+  0.0010 point, mean dloss and dstretch 0.0000: no bigger files than today.
+- **Repeatable: yes**, but only by scoring every frame on the GPU: with
+  `n_subsample` libvmaf 3.2.0's CUDA motion score changes from run to run.
+- **Every 3rd frame on the GPU:** accepted, not usable (above); scored every
+  frame and thinned in the log instead, so the GPU does 3× the CPU's work.
+- **Speed:** `hybrid` saves 25% per SDR episode (39.4 min vs 52.5), but the
+  same libvmaf build **on the CPU, today's `ce_score` unchanged, saves 28%**
+  (37.7 min) with CAMBI identical and VMAF the same (all 32 compares `same`,
+  4K included), 25% on 4K HDR (`hybrid` 13%). The gain is libvmaf 3.2 +
+  ffmpeg master over the system's libvmaf 3.0.0 + ffmpeg 8.1.4, not the GPU:
+  on a GTX 1650 Ti, VMAF on the GPU (13.9 s) is no faster than on the new
+  CPU build (13.4 s), and slower on 4K (90 s vs 73 s).
+
+**What was done, under the user's go-ahead** (18% or more, D8 passed):
+`mkv-shrink.sh` measures with `~/.local/opt/vmaf-gpu/bin/ffmpeg` (or
+`MKV_SHRINK_MEASURE_FFMPEG`) when it is there and its libvmaf scores VMAF
+with CAMBI, on the CPU, with the same code as before (`CE_FFMPEG` in
+`lib/chunk-encode.sh`); otherwise the system ffmpeg, as before.
+`--system-measure` forces the system ffmpeg. Encoding stays on the system
+ffmpeg. SDR and HDR both, since the 4K compares are all `same`. The measuring
+ffmpeg is not part of the settings key: block work and verdicts from earlier
+runs stay valid (the scores are the same). No GPU code went into the script:
+`hybrid` would be slower than what went in. Test: `t_measure_ffmpeg`.
+
+**Left to the user:**
+- Keep the change (commits not pushed). The build is from git master at the
+  commits in Task 2, not a release: it does not update with the system, and a
+  rebuild should be checked with `bench-measure.sh`'s `compare` before use.
+- **The VMAF-first search** (CAMBI only on the candidate) is not worth it now:
+  on the new build VMAF alone is 13.4 s vs 14.6 s with CAMBI (~2 min an
+  episode). Not done.
+- The same build is the one D4 wanted for Netflix's HDR VMAF; that switch is
+  still its own decision (README status snapshot).
 
 ### Decisions taken while running (2026-12-17, with the user)
 
@@ -282,3 +324,86 @@ an episode (−32%). A try that scores VMAF only on the GPU cannot beat the
 decode floor (8.4 s). 4K HDR: VMAF is nearly all of `cpu-both`, CAMBI alone
 64 s, the floor 37 s (decoding 4K HEVC on the CPU and the PU21 filter).
 
+### Task 2: the build
+
+| | |
+| --- | --- |
+| libvmaf | git `97c395bc68d82cec5681d2af901c6b7fd79e2e61` (2026-12-17, "feature/cambi: per-row pipelined implementation"), reports 3.2.0; meson `-Denable_cuda=true -Denable_zimg=true`, `gencode` with `sm_75`; in `~/src/vmaf` |
+| ffmpeg | git `45b88225fdacb139e4b11bc7c33093688d590a2d` (N-130125, 2026-12-17), static libav*, in `~/src/ffmpeg`: `--enable-nonfree --enable-ffnvcodec --enable-cuda --enable-cuvid --enable-nvdec --enable-libvmaf --enable-cuda-nvcc --extra-cflags=-I/usr/local/cuda/include --extra-ldflags="-L/usr/local/cuda/lib64 -Wl,-rpath,$PREFIX/lib64" --disable-doc` (`--enable-cuda-nvcc`: no clang here, and `scale_cuda` needs one of the two), `NVCCFLAGS` for `compute_75` |
+| Prefix | `~/.local/opt/vmaf-gpu` (`bin/ffmpeg`, `lib64/libvmaf.so.3`) |
+| Checks | `-filters` lists `libvmaf`, `libvmaf_cuda`, `scale_cuda`, `hwupload_cuda`; `ldd` finds `libvmaf.so.3` in the prefix; `which -a ffmpeg` still only `/usr/bin/ffmpeg`; the system ffmpeg has no `libvmaf_cuda` |
+
+### Task 3: GPU modes and the comparison
+
+**Findings while building the modes** (fixtures first, then the real blocks):
+
+- **`n_subsample` and `libvmaf_cuda`:** accepted, the JSON has `ceil(LEN/3)`
+  frames, but with it the CUDA motion feature (`integer_motion2`) changes from
+  run to run (a race in libvmaf 3.2.0's CUDA code), so VMAF does too. With
+  every frame scored it is the same every run and equals the CPU's to ~0.001.
+  The GPU modes therefore score every frame and keep frames 0, 3, 6… in the
+  log, the pooled scores computed again from them as libvmaf pools them
+  (`GPU_SUB=post`, the default; `GPU_SUB=lib` passes `n_subsample`). The GPU
+  then does 3× the work of the CPU.
+- **HDR frames:** `libvmaf_cuda` takes only `yuv420p` and `yuv444p16`; the
+  10-bit PU21 frames are widened with `format=yuv444p16` (VMAF reads luma
+  only): the same scores.
+- **CAMBI's name:** libvmaf 3.2 logs CAMBI with the PQ curve as
+  `cambi_eotf_pq` (3.0: `cambi`), same values. `ce_score`'s HDR merge looked
+  for `cambi` only and would have failed every HDR block on the new build;
+  fixed (`_ce_merge_cambi` takes either).
+- **The new build's CPU libvmaf is much faster than the system's** (3.2.0 at
+  that commit + ffmpeg master vs 3.0.0 + ffmpeg 8.1.4): VMAF alone 13.4 s vs
+  21.8 s, CAMBI alone 9.3 s vs 13.2 s, today's whole measure (`cpu-both`,
+  `ce_score` itself) 14.6 s vs 23.9 s, the same scores. So today's measuring
+  was also run on the new build, all on the CPU (`temp/bench/newcpu/`), to tell
+  the GPU's gain from the newer libvmaf's.
+- **`gpu-vmaf-nvdec`** is the fastest (7.8 s) but **stricter, not the same**:
+  `scale_cuda`'s 10→8-bit conversion is not `format=yuv420p`'s (frames differ
+  by up to 1.36 points), and one of its 25 lines (DS 4:10, CQ 20) was not the
+  same twice.
+
+**Seconds per block** (mean of self and CQ 16, 20, 24, 28; second of two runs).
+`system` is Task 1; `new` is the new build, all on the CPU; `hybrid` is VMAF
+on the GPU (every frame) + CAMBI on the new build's CPU, one command.
+
+| Block | cpu-both system | cpu-both new | cpu-vmaf new | cpu-cambi new | gpu-vmaf | gpu-vmaf-nvdec | hybrid |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| DS 0:00 | 26.2 | 14.9 | 13.9 | 9.9 | 14.4 | 8.1 | 16.0 |
+| DS 4:10 | 22.8 | 13.7 | 12.9 | 8.1 | 13.0 | 7.9 | 13.6 |
+| DS 5:40 | 23.2 | 14.4 | 12.7 | 9.1 | 13.3 | 7.9 | 15.6 |
+| DS 16:40 | 24.0 | 15.3 | 14.2 | 9.8 | 14.9 | 7.6 | 16.8 |
+| DS 18:40 | 23.5 | 14.9 | 13.5 | 9.5 | 14.0 | 7.4 | 16.6 |
+| **SDR mean** | **23.9** | **14.6** | **13.4** | **9.3** | **13.9** | **7.8** | **15.7** |
+| BR 14:06 (HDR) | 99.2 | 66.1 | 64.4 | 42.6 | 81.0 | – | 81.3 |
+| BR 5:05 (HDR) | 101.8 | 70.9 | 79.6 | 53.5 | 97.4 | – | 87.1 |
+| BR 6:04 (HDR) | 98.5 | 66.2 | 74.5 | 48.7 | 92.2 | – | 81.7 |
+| **HDR mean** | **99.8** | **67.7** | **72.8** | **48.3** | **90.2** | – | **83.4** |
+
+**Compares** (D8; per CQ 16, 20, 24, 28; `temp/bench/gpu/*/results.tsv`,
+`temp/bench/newcpu/*/results.tsv`):
+
+| A vs B | Lines | same | stricter | LOOSER | Largest frame diff | Mean dloss / dstretch |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| cpu-vmaf new vs gpu-vmaf (SDR + HDR) | 32 | 32 | 0 | 0 | 0.0010 | 0.0000 / 0.0000 |
+| cpu-vmaf new vs hybrid (SDR + HDR) | 32 | 32 | 0 | 0 | 0.0010 | 0.0000 / 0.0000 |
+| cpu-vmaf system vs cpu-vmaf new | 32 | 32 | 0 | 0 | 0.0005 | 0.0000 / 0.0000 |
+| cpu-both system vs cpu-both new | 32 | 32 | 0 | 0 | 0.0005 | 0.0000 / 0.0000 |
+| cpu-vmaf new vs gpu-vmaf-nvdec (SDR) | 20 | 0 | 20 | 0 | 1.3552 | 0.0406 / 0.1149 |
+
+CAMBI: `cpu-both` new equals `cpu-both` system to the 4 decimals logged, on
+all 40 lines (self and every CQ, SDR and HDR). Repeatable (`same_both_runs`):
+`cpu-vmaf`, `gpu-vmaf`, `hybrid`, `cpu-both`, `cpu-cambi` 40/40 each;
+`gpu-vmaf-nvdec` 24/25.
+
+**Projection per 24-min SDR episode**, `24 × (3 × encode + 4 × measure)`,
+against today's 3151 s ≈ 52.5 min:
+
+| Measuring with | Measure | Episode | Saving |
+| --- | ---: | ---: | ---: |
+| today (system, CPU) | 23.9 s | 52.5 min | – |
+| `hybrid` (GPU VMAF + new-build CPU CAMBI) | 15.7 s | 39.4 min | −25% |
+| **new build, all CPU (today's `ce_score`)** | **14.6 s** | **37.7 min** | **−28%** |
+
+4K HDR, per 60 s block (`3 × 37.0 + 4 × measure`): today 510 s; new build
+on the CPU 382 s (−25%); `hybrid` 445 s (−13%).

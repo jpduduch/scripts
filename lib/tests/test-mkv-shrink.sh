@@ -54,6 +54,30 @@ t_sdr_baseline() {
     qs=$(qs_of "$W/sdr.mkv")
     echo "    CQ per block: $qs"
     assert_eq "$SDR_BASELINE_QS" "$qs" "SDR CQs unchanged"
+    assert_contains "$LOG" "        next CQ " "sdr: the search logs where it aims"
+    assert_contains "$LOG" "block 1/3 -> CQ 26," "sdr: block 1 logged"
+    assert_contains "$(grep 'block 1/3 ->' "$W/log")" "left for this file's blocks" "sdr: time left after block 1"
+    assert_fail "sdr: no time left after the last block" grep -q "block 3/3 ->.*left for" "$W/log"
+}
+
+# The secant search's decisions, on made-up tries ("Q ratio verdict"): no
+# encoding. sn MIN MAX SLOPE LAST TRIES...
+t_secant_next() {
+    sn() { local a=$1 b=$2 c=$3 d=$4; shift 4; echo $(printf '%s\n' "$@" | (. "$HERE/../chunk-encode.sh"; ce_secant_next "$a" "$b" "$c" "$d")); }
+    assert_eq "try 23 20" "$(sn 4 32 0.2 20 '20 0.5 pass')" "secant: first step up, from the slope"
+    assert_eq "try 16 20" "$(sn 4 32 0.2 20 '20 2 fail')" "secant: first step down, from the slope"
+    assert_eq "try 28 20" "$(sn 4 32 0.2 20 '20 0.005 pass')" "secant: at most 8 steps at once"
+    assert_eq "try 23 20 26" "$(sn 4 32 0.2 26 '20 0.5 pass' '26 1.5 fail')" "secant: the line through the bracket"
+    assert_eq "try 14 18 20" "$(sn 4 32 0.2 18 '20 3 fail' '18 2 fail')" "secant: the line through two fails"
+    assert_eq "try 21 20 23" "$(sn 4 32 0.2 23 '20 0.99 pass' '23 1.01 fail')" "secant: inside the bracket"
+    assert_eq "stop 22" "$(sn 4 32 0.2 23 '22 0.9 pass' '23 1.1 fail')" "secant: a pass next to a fail"
+    assert_eq "stop 32" "$(sn 4 32 0.2 32 '32 0.5 pass')" "secant: a pass at the top"
+    assert_eq "stop none" "$(sn 4 32 0.2 4 '6 1.2 fail' '4 1.5 fail')" "secant: a fail at the bottom"
+    assert_eq "stop 11" "$(sn 4 32 0.2 9 '10 1.1 fail' '11 0.9 pass' '12 1.2 fail' '9 0.95 pass')" "secant: scores out of order"
+    local sl
+    sl=$(printf '24 1.2\n20 0.5\n' | (. "$HERE/../chunk-encode.sh"; ce_secant_slope 0.2))
+    assert_near 0.2189 "$sl" 0.0001 "secant: a block's slope, lowest to highest Q"
+    assert_eq 0.200000 "$(echo '20 0.5' | (. "$HERE/../chunk-encode.sh"; ce_secant_slope 0.2))" "secant: one try keeps the slope"
 }
 
 t_default_blocks() {

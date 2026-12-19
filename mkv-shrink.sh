@@ -30,8 +30,11 @@
 #        - CAMBI (banding, 0 = none; around 5 starts to be visible): at most
 #          --cambi-max, or the original's own banding plus 0.5 when it already
 #          has more.
-#      The search starts at the previous block's setting and moves two steps,
-#      then one: usually three tries a block.
+#      The search starts at the previous block's setting and, from how far
+#      each try lands from the limits, aims straight at the setting where
+#      they are crossed (a secant search): usually two or three tries a
+#      block. After each block the log estimates the time left for the
+#      file's blocks, from the blocks this run has searched.
 #   3. The chosen block encodes are joined (they are the result: no encode
 #      again) with every other stream of the original.
 #      A block may come out bigger than the same stretch of the original
@@ -325,8 +328,8 @@ X265_OPTS=(-preset "$PRESET" -pix_fmt yuv420p10le -x265-params "log-level=error:
 # Q_MIN is low on purpose: a block that passes only below the usual range
 # (fine grain in a dark shot: one passed at NVENC CQ 9, ~58 Mb/s, against a
 # 35 Mb/s original) gets the bits it needs, and the file's total decides
-# (--min-saving). Blocks that pass higher never get there: the search moves
-# down from the previous block's setting only while it fails. NVENC's CQ 0
+# (--min-saving). Blocks that pass higher never get there: the search goes
+# below a setting only after that setting failed. NVENC's CQ 0
 # means "the encoder chooses", not best.
 if [ "$ENCODER" = nvenc ]; then
     CE_ENC_CODEC=hevc_nvenc CE_ENC_OPTS=("${NVENC_OPTS[@]}") CE_QNAME=CQ BASE_TITLE="NVENC (GPU)"
@@ -365,13 +368,22 @@ set_encoder() {
     fi
     # Everything that changes the result; earlier block work is reused only
     # if it was made with the same.
-    SETTINGS="v$TAG_VERSION $CE_ENC_CODEC ${CE_ENC_OPTS[*]} loss=$MAX_LOSS stretch=$MAX_LOW_LOSS cambi=$CAMBI_MAX+$CAMBI_MARGIN every=$MEASURE_EVERY block=$BLOCK_SECONDS q=$Q_MIN-$Q_MAX scdet=$CE_SCDET_THRESHOLD$hdr"
+    SETTINGS="v$TAG_VERSION $CE_ENC_CODEC ${CE_ENC_OPTS[*]} loss=$MAX_LOSS stretch=$MAX_LOW_LOSS cambi=$CAMBI_MAX+$CAMBI_MARGIN every=$MEASURE_EVERY block=$BLOCK_SECONDS q=$Q_MIN-$Q_MAX search=secant scdet=$CE_SCDET_THRESHOLD$hdr"
 }
 set_encoder sdr
 
 # ------------------------------------------------------------------ analysis
 
 mmss() { awk -v t="$1" 'BEGIN { printf "%d:%02d", int(t / 60), int(t) % 60 }'; }
+# eta_text SECONDS FRAMES LEFT: "about N min left for this file's blocks"
+# LEFT frames at the pace of FRAMES in SECONDS; nothing when none are left.
+eta_text() {
+    awk -v s="$1" -v f="$2" -v l="$3" 'BEGIN {
+        if (l <= 0 || f <= 0) exit
+        m = int(s * l / f / 60 + 0.5)
+        t = (m < 1 ? "under a minute" : "about " (m < 60 ? m " min" : int(m / 60) " h " sprintf("%02d", m % 60) " min"))
+        print t " left for this file'"'"'s blocks" }'
+}
 
 # dyn_prepare SRC DIR FRAMES: the dynamic metadata to keep (KEEP_DV,
 # KEEP_HP), taken from SRC into DIR once (a resume reuses it), and checked to
@@ -439,7 +451,7 @@ verdict() {
 # encode in TMP, 2 after a dry run's block list, 3 when the file is to be left
 # alone (said why), 1 on failure.
 analyse() {
-    local src=$1 vbps=$2 dur=$3 n i q prev=$Q_START total=0 qs=""
+    local src=$1 vbps=$2 dur=$3 n i q prev=$Q_START total=0 qs="" t0 spent=0 spent_frames=0 frames eta
     ce_open "$src" "$SETTINGS" || { log "  cannot make the work folder beside the file"; return 1; }
     if [ -s "$CE_DIR/verdict" ]; then
         local kind data
@@ -472,14 +484,20 @@ analyse() {
     fi
     dyn_prepare "$src" "$CE_DIR" "$(ce_frame_count)" || return 1
     log "  searching $CE_QNAME $Q_MIN-$Q_MAX ($ENC_TITLE): loss <= $MAX_LOSS, worst 2 s <= $MAX_LOW_LOSS, banding <= $CAMBI_MAX; 1 frame in $MEASURE_EVERY"
+    frames=$(ce_frame_count)
     for ((i = 0; i < n; i++)); do
         ce_block "$i"
-        q=$(ce_chosen "$i")
+        q=$(ce_chosen "$i") eta=""
         if [ -z "$q" ]; then
             log "    block $((i + 1))/$n: $(mmss "$CE_T0") +$(printf '%.0f' "$CE_SECS") s"
+            t0=$(date +%s)
             ce_self "$i" || { log "  could not score the original"; return 1; }
             ce_search "$i" "$prev" "$Q_MIN" "$Q_MAX" || { log "  the search broke off"; return 1; }
             q=$(ce_chosen "$i")
+            # Time left: the frames still to search at this run's pace so
+            # far (blocks resumed from an earlier run took no time here).
+            spent=$((spent + $(date +%s) - t0)) spent_frames=$((spent_frames + CE_LEN))
+            eta=$(eta_text "$spent" "$spent_frames" "$((frames - CE_START - CE_LEN))")
         fi
         if [ "$q" = none ]; then
             verdict limits - "block $((i + 1)) fails the limits even at $CE_QNAME $Q_MIN; the original stays"
@@ -487,7 +505,7 @@ analyse() {
         fi
         local bytes
         bytes=$(ce_result "$i" "$q" 6)
-        log "    block $((i + 1))/$n -> $CE_QNAME $q, $(awk -v b="$bytes" -v s="$CE_SECS" 'BEGIN { printf "%.1f", b * 8 / s / 1e6 }') Mb/s"
+        log "    block $((i + 1))/$n -> $CE_QNAME $q, $(awk -v b="$bytes" -v s="$CE_SECS" 'BEGIN { printf "%.1f", b * 8 / s / 1e6 }') Mb/s${eta:+; $eta}"
         total=$((total + bytes)); qs+="${qs:+ }$q"; prev=$q
     done
     if ! saving_ok "$total" "$vbps" "$dur"; then

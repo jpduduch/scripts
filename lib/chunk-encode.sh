@@ -265,45 +265,123 @@ ce_try() {
 # ce_result I Q FIELD: one field of a try's result (1 verdict ... 6 bytes).
 ce_result() { awk -v f="$3" '{ print $f }' "$CE_DIR/b$1.q$2.res"; }
 
+# ce_ratio I Q: how far a try is from the limits, the largest of loss/limit,
+# worst-stretch/limit and banding/its limit: at most 1 when it passes.
+ce_ratio() {
+    awk -v ml="$CE_MAX_LOSS" -v ms="$CE_MAX_STRETCH_LOSS" '{
+        r = $2 / ml; s = $3 / ms; c = $4 / $5
+        if (s > r) r = s; if (c > r) r = c; printf "%.6f\n", r }' "$CE_DIR/b$1.q$2.res"
+}
+
+# The search is a secant search. log(ratio) rises nearly evenly as Q goes up
+# (ratio itself bends upwards), so a straight line through two tries,
+# on log(ratio), points close to the Q where the limits are crossed. The
+# search tries the Q just below that point, draws the line again through the
+# two tries nearest the crossing, and stops when a pass sits next to a fail.
+# On real 1-minute blocks it takes 2-3 tries where steps of 2 took 3-8, and
+# chooses the same Q (docs/superpowers/plans/2026-12-19-search-speed-experiment.md).
+#
+# CE_SLOPE: log(ratio) per Q step, for the first step of a block, before it
+# has two tries of its own; afterwards each block starts from the slope the
+# block before it measured (ce_secant_slope).
+CE_SLOPE=0.2
+
+# ce_secant_next MIN MAX SLOPE LAST: reads the block's tries so far, one
+# "Q ratio pass|fail" per line, LAST the one just made. Prints "stop BEST"
+# (BEST the highest Q that passed, or none) when the search is over, else
+# "try Q QA QB", the next Q and the tries its line went through (QB empty:
+# from QA with SLOPE). Shared with lib/tests/bench-search.sh.
+ce_secant_next() {
+    awk -v min="$1" -v max="$2" -v slope="$3" -v last="$4" '
+        function lg(r) { return log(r > 0.01 ? r : 0.01) }
+        { r[$1 + 0] = $2; ok[$1 + 0] = ($3 == "pass") }
+        END {
+            # P: the highest pass. F: the lowest fail above it. Scores are not
+            # always in order with Q, so both come from every try.
+            P = ""; F = ""
+            for (q in ok) if (ok[q] && (P == "" || q + 0 > P)) P = q + 0
+            for (q in ok) if (!ok[q] && (P == "" || q + 0 > P) && (F == "" || q + 0 < F)) F = q + 0
+            if (P != "" && (P == max || F == P + 1)) { print "stop", P; exit }
+            if (P == "" && F == min) { print "stop none"; exit }
+            # The line: through the bracket when there is one; else through
+            # the last try and the try nearest it; else from the last try
+            # with the slope given.
+            if (P != "" && F != "") { qa = P; qb = F }
+            else {
+                qa = last; qb = ""
+                for (q in r) if (q + 0 != qa && (qb == "" || (q - qa) ^ 2 < (qb - qa) ^ 2 ||
+                    ((q - qa) ^ 2 == (qb - qa) ^ 2 && q + 0 < qb))) qb = q + 0
+            }
+            sl = slope
+            if (qb != "") { d = (lg(r[qb]) - lg(r[qa])) / (qb - qa); if (d > 0.01) sl = d }
+            g = qa - lg(r[qa]) / sl
+            # At most 8 steps at once, then the Q just below the crossing
+            # (towards passing), inside the bracket and the range.
+            if (g > qa + 8) g = qa + 8; if (g < qa - 8) g = qa - 8
+            n = int(g); if (n > g) n--
+            if (P != "" && n <= P) n = P + 1
+            if (F != "" && n >= F) n = F - 1
+            if (n < min) n = min; if (n > max) n = max
+            if (n in r) { print "ce_secant_next: Q " n " was tried already" > "/dev/stderr"; exit 1 }
+            print "try", n, qa, qb
+        }'
+}
+
+# ce_secant_slope DEFAULT: the slope of a block's tries, "Q ratio" per line,
+# from its lowest Q to its highest; DEFAULT when that is under 2 tries or
+# not rising.
+ce_secant_slope() {
+    sort -n | awk -v s="$1" 'function lg(r) { return log(r > 0.01 ? r : 0.01) }
+        { q[NR] = $1; r[NR] = lg($2) }
+        END { sl = (NR > 1 ? (r[NR] - r[1]) / (q[NR] - q[1]) : 0); printf "%.6f\n", (sl > 0.01 ? sl : s) }'
+}
+
+# _ce_tries I [VERDICT]: block I's tries on disk, "Q ratio" (and "pass|fail"
+# with VERDICT) per line.
+_ce_tries() {
+    local f q
+    for f in "$CE_DIR/b$1".q*.res; do
+        [ -e "$f" ] || continue
+        q=${f##*.q}; q=${q%.res}
+        printf '%s %s%s\n' "$q" "$(ce_ratio "$1" "$q")" "${2:+ $(ce_result "$1" "$q" 1)}"
+    done
+}
+
+# _ce_block_slope I: the slope block I starts from: the one the blocks before
+# it measured, each from the one before it (CE_SLOPE for the first). Worked
+# out from the tries on disk, so a resumed run searches as one run would.
+_ce_block_slope() {
+    local j slope=$CE_SLOPE
+    for ((j = 0; j < $1; j++)); do slope=$(_ce_tries "$j" | ce_secant_slope "$slope"); done
+    printf '%s\n' "$slope"
+}
+
 # ce_search I GUESS MIN MAX: the highest Q in MIN..MAX whose encode passes,
-# starting at GUESS and moving two steps at a time, then one. Sets CE_Q, or
-# leaves it empty when not even MIN passes. Logs one line per try.
+# starting at GUESS (the secant search above). Sets CE_Q, or leaves it empty
+# when not even MIN passes. Logs one line per try.
 ce_search() {
-    local i=$1 q=$2 min=$3 max=$4 pass="" fail="" n
+    local i=$1 q=$2 min=$3 max=$4 slope verb qa qb pass
     [ "$q" -ge "$min" ] || q=$min
     [ "$q" -le "$max" ] || q=$max
-    _ce_try_log() {
-        ce_try "$i" "$1" || return 1
+    slope=$(_ce_block_slope "$i")
+    while :; do
+        ce_try "$i" "$q" || return 1
         log "$(LC_ALL=C printf '      %s %2d: VMAF loss %4.2f, worst %ss %4.2f, banding %4.1f/%-4.1f %6.2f Mb/s  %s' \
-            "$CE_QNAME" "$1" "$(ce_result "$i" "$1" 2)" "$CE_STRETCH_SECONDS" "$(ce_result "$i" "$1" 3)" \
-            "$(ce_result "$i" "$1" 4)" "$(ce_result "$i" "$1" 5)" \
-            "$(awk -v b="$(ce_result "$i" "$1" 6)" -v s="$CE_SECS" 'BEGIN { print b * 8 / s / 1e6 }')" \
-            "$(ce_result "$i" "$1" 1)")"
-    }
-    _ce_try_log "$q" || return 1
-    if [ "$(ce_result "$i" "$q" 1)" = pass ]; then
-        pass=$q; n=$((q + 2))
-        while [ "$n" -le "$max" ]; do
-            _ce_try_log "$n" || return 1
-            if [ "$(ce_result "$i" "$n" 1)" = pass ]; then pass=$n; n=$((n + 2)); else fail=$n; break; fi
-        done
-    else
-        fail=$q; n=$((q - 2))
-        while [ "$n" -ge "$min" ]; do
-            _ce_try_log "$n" || return 1
-            if [ "$(ce_result "$i" "$n" 1)" = pass ]; then pass=$n; break; else fail=$n; n=$((n - 2)); fi
-        done
-        if [ -z "$pass" ] && [ "$n" -lt "$min" ] && [ "$fail" -gt "$min" ]; then
-            _ce_try_log "$min" || return 1
-            [ "$(ce_result "$i" "$min" 1)" = fail ] || pass=$min
+            "$CE_QNAME" "$q" "$(ce_result "$i" "$q" 2)" "$CE_STRETCH_SECONDS" "$(ce_result "$i" "$q" 3)" \
+            "$(ce_result "$i" "$q" 4)" "$(ce_result "$i" "$q" 5)" \
+            "$(awk -v b="$(ce_result "$i" "$q" 6)" -v s="$CE_SECS" 'BEGIN { print b * 8 / s / 1e6 }')" \
+            "$(ce_result "$i" "$q" 1)")"
+        read -r verb q qa qb < <(_ce_tries "$i" verdict | ce_secant_next "$min" "$max" "$slope" "$q") || return 1
+        [ "$verb" = try ] || { pass=${q/none/}; break; }
+        if [ -n "$qb" ]; then
+            log "        next $CE_QNAME $q: where the line through $CE_QNAME $qa and $qb crosses the limits"
+        else
+            log "        next $CE_QNAME $q: from $CE_QNAME $qa, at the slope $([ "$i" -eq 0 ] && echo "a block usually has" || echo "the blocks before measured")"
         fi
-    fi
-    if [ -n "$pass" ] && [ -n "$fail" ] && [ $((fail - pass)) -eq 2 ]; then
-        _ce_try_log "$((pass + 1))" || return 1
-        [ "$(ce_result "$i" "$((pass + 1))" 1)" = fail ] || pass=$((pass + 1))
-    fi
+    done
     CE_Q=$pass
-    # Only the chosen encode is kept.
+    # Only the chosen encode is kept (the results stay: the next block's
+    # first step, and a resume, read them).
     local f
     for f in "$CE_DIR/b$i".q*.mkc; do
         [ -e "$f" ] || continue

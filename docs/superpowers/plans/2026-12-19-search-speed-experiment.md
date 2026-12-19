@@ -1,8 +1,12 @@
 # mkv-shrink: fewer and faster CQ tries, an experiment
 
-> **Status 2026-12-19: done; waiting for the user's decision.** Secant saves
-> 19-25% of the time with the same CQ on every block; overlapping the GPU
-> encode with the CPU measuring saves little or nothing. Results at the end.
+> **Status 2026-12-19: done; decided.** Secant saves 19-25% of the time
+> with the same CQ on every block; overlapping the GPU encode with the CPU
+> measuring saves little or nothing. The user's decision: the secant search
+> goes into `ce_search` (`lib/chunk-encode.sh`), no overlap. In the bench the
+> former search is now called `steps`; the secant strategy calls
+> `ce_secant_next`, and replaying both runs with `--cached` through it gave
+> the same tries, in the same order, on all 34 blocks. Results at the end.
 
 **Goal:** Find out, with numbers, how much of mkv-shrink's time per episode
 (~40 min, almost all of it tries: one NVENC encode and one measuring of a

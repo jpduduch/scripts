@@ -17,6 +17,10 @@
 #      /etc/systemd/system (system services) or ~/.config/systemd/user (user
 #      services), systemd reloads its units, and the running processes are
 #      reniced as well, so no restart is needed.
+#      A user service with a negative nice also needs the user manager's
+#      RLIMIT_NICE raised: without it systemd --user quietly starts the
+#      service at nice 0. A LimitNICE= drop-in for user@UID.service (sudo) is
+#      written; it applies from the next login. Reset leaves it in place.
 #   4. Reset removes the drop-in (after asking) and puts the processes back to
 #      the service's own default. With --session and a drop-in present, it only
 #      goes back to the drop-in's value and keeps the file.
@@ -55,7 +59,10 @@ Raises or lowers the CPU priority (nice) of a systemd service.
 
   --session     only the running processes; lasts until the service restarts
   --permanent   writes the drop-in <unit>.d/$DROPIN_NAME (Nice=N) and
-                reloads systemd; the running processes are reniced too
+                reloads systemd; the running processes are reniced too.
+                A user service below nice 0 also gets LimitNICE= on
+                user@UID.service (sudo; from the next login), or systemd
+                --user would start it at nice 0
   --user        only user services (default: system and user services)
   -n, --dry-run show what would be done, change nothing
   -h, --help    this text
@@ -330,6 +337,30 @@ if [[ $MODE == permanent && $ACTION != reset ]]; then
         echo "Wrote $DROPIN"
     fi
     reload
+    # The user manager runs without privileges: RLIMIT_NICE is 0, so it can't
+    # lower a service's nice below 0 and quietly starts it at the closest value
+    # it may use (0). Raise the limit of this user's manager (user@UID) so the
+    # drop-in holds after a reboot. An RLIMIT_NICE of r allows nice 20-r.
+    if [[ $SCOPE == user ]] && ((TARGET < 0)); then
+        need_lim=$((20 - TARGET))
+        cur_lim=$(systemctl show -p LimitNICE --value "user@$UID.service" 2>/dev/null || true)
+        [[ $cur_lim =~ ^[0-9]+$ ]] || cur_lim=0
+        if ((cur_lim < need_lim)); then
+            mgr_dir=/etc/systemd/system/user@$UID.service.d
+            MGR=()
+            ((EUID != 0)) && MGR=(sudo)
+            run "${MGR[@]}" mkdir -p "$mgr_dir"
+            if ((DRY)); then
+                printf '+ write %s: [Service] LimitNICE=%s\n' "$mgr_dir/$DROPIN_NAME" "$need_lim"
+            else
+                printf '# svc-nice: lets the user manager start services down to nice %s\n[Service]\nLimitNICE=%s\n' \
+                    "$TARGET" "$need_lim" | "${MGR[@]}" tee "$mgr_dir/$DROPIN_NAME" >/dev/null
+                echo "Wrote $mgr_dir/$DROPIN_NAME (LimitNICE=$need_lim, nice down to $TARGET)"
+            fi
+            run "${MGR[@]}" systemctl daemon-reload
+            echo "A negative nice for a user service takes effect from the next login (or reboot)."
+        fi
+    fi
 fi
 
 if [[ -z $TARGET ]]; then

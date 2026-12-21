@@ -131,17 +131,41 @@ fica sem internet.
 
 ## 5. Internet do HTPC com o host desligado
 
-Neste esquema, o HTPC só tem internet com o host ligado. Há duas saídas:
+No Sagemcom, o HTPC só tem internet com o host ligado. Há duas saídas:
 
 - **Adaptador Wi-Fi USB no HTPC** (recomendado; de chip MediaTek, por exemplo,
   que funciona no Fedora sem driver extra). O Wi-Fi interno fica só com o
   Sagemcom e o adaptador fica na Telenor, de preferência no 2,4 GHz. Assim o
   host não precisa mais repassar a internet, e a etapa de NAT do script fica
   sobrando.
-- **Sem comprar nada:** um serviço no HTPC volta sozinho para a Telenor quando
-  o host não responde, e um atalho "Modo streaming" muda de volta para o
-  Sagemcom, acorda o host (Wake-on-LAN) e abre o Moonlight. Ainda não foi
-  feito.
+- **Sem comprar nada: `wifi-failover.sh`** (feito em 21/12/2026). É um serviço
+  que muda o Wi-Fi do HTPC sozinho:
+  - no Sagemcom, testa o host (`192.168.0.2`) a cada 5 s. Depois de 3 falhas
+    seguidas, troca para a `TN-UZ7383`;
+  - na Telenor, procura o host pela rede da Telenor como `outerheaven.local`
+    (o Wi-Fi do host também está nela) e, quando ele responde, volta para o
+    Sagemcom;
+  - se o Sagemcom falhar de novo menos de 5 min depois de voltar, a próxima
+    tentativa espera o dobro (60 s, 120 s... até 30 min), para não ficar
+    trocando sem parar;
+  - se o próprio Sagemcom sumir, o NetworkManager já cai para a Telenor
+    sozinho, porque os dois perfis conectam automaticamente e o Sagemcom tem
+    prioridade 10.
+
+  Instalar (uma vez): `sudo ./wifi-failover.sh --install`. Acompanhar:
+  `journalctl -fu wifi-failover` ou `./wifi-failover.sh --status`. Remover:
+  `sudo ./wifi-failover.sh --uninstall`.
+
+  Trocar na mão, sem sudo:
+
+  | Comando | O que faz |
+  | --- | --- |
+  | `wifi-failover.sh --sagemcom` | Muda para o "Outer Heaven 5G" e avisa se o host não responder |
+  | `wifi-failover.sh --telenor` | Muda para a `TN-UZ7383` |
+
+  O serviço continua valendo depois de uma troca manual. Com o host desligado,
+  ele volta para a Telenor em uns 15 s. Com o host ligado, sai da Telenor e
+  volta para o Sagemcom na verificação seguinte.
 
 ## Configurações por máquina ou por usuário
 

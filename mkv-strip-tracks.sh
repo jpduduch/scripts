@@ -3,15 +3,15 @@
 # mkv-strip-tracks.sh - keeps only the movie's original-language audio and the
 # English subtitles in MKV files. Video, chapters and attachments are kept
 # untouched (nothing is re-encoded; mkvmerge just remuxes). --sub-lang keeps
-# subtitles in other languages too. Commentary tracks (audio and subtitles) are
-# removed even in those languages: found by the Matroska "commentary" flag or
-# "comment" in the track name (also "comentário", "kommentar");
-# --keep-commentary keeps them.
+# subtitles in other languages too, --audio-lang picks the audio languages
+# (e.g. original and dub) instead of the original. Commentary tracks (audio
+# and subtitles) are removed even in those languages: found by the Matroska
+# "commentary" flag or "comment" in the track name (also "comentário",
+# "kommentar"); --keep-commentary keeps them.
 #
-# The original language comes from, in order:
-#   1. --audio-lang, if given
-#   2. tracks the file itself flags as original (Matroska "original" flag)
-#   3. Wikidata, looked up by the title and year in the file name
+# Without --audio-lang, the original language comes from, in order:
+#   1. tracks the file itself flags as original (Matroska "original" flag)
+#   2. Wikidata, looked up by the title and year in the file name
 # A file whose audio tracks all share one language needs no lookup.
 #
 # The new file is written beside the original, checked, and only then replaces
@@ -44,7 +44,7 @@ KEEP_COMMENTARY=no
 RECURSIVE=no
 COMMENTARY_RE='comment|coment[aá]rio|kommentar'
 DRY_RUN=no
-LANG_ARG=""
+AUDIO_ARGS=()
 SUB_ARGS=()
 
 log() { printf '[mkv-strip-tracks] %s\n' "$*" >&2; }
@@ -58,15 +58,16 @@ Keeps only the original-language audio and the English subtitles, in place,
 and removes commentary tracks (audio and subtitles) even in those languages.
 A FOLDER means the .mkv files directly in it; -r goes into subfolders too.
 
-The original language is taken from --audio-lang, else from tracks the file flags
-as original, else looked up on Wikidata by the title and year in the file
-name (e.g. "Parasite.2019.1080p.mkv" -> Korean). Files where every audio
-track has the same language need no lookup.
+Unless --audio-lang says which audio to keep, the original language is taken
+from tracks the file flags as original, else looked up on Wikidata by the
+title and year in the file name (e.g. "Parasite.2019.1080p.mkv" -> Korean).
+Files where every audio track has the same language need no lookup.
 
 Options:
-  -a, --audio-lang CODE
-                   original language, skipping the lookup (ja, jpn, pt...);
-                   applies to every file given
+  -a, --audio-lang CODES
+                   audio languages to keep, comma-separated or repeated
+                   (e.g. ja,pt); replaces the original language, skipping the
+                   lookup, and applies to every file given
   -s, --sub-lang CODES
                    subtitle languages to keep, comma-separated or repeated
                    (e.g. pt,en); replaces the English default, so list
@@ -87,8 +88,8 @@ HELP
 FILES=()
 while [ $# -gt 0 ]; do
     case "$1" in
-        -a|--audio-lang) [ $# -ge 2 ] || die "$1 needs a language code"; LANG_ARG="$2"; shift ;;
-        --audio-lang=*) LANG_ARG="${1#*=}" ;;
+        -a|--audio-lang) [ $# -ge 2 ] || die "$1 needs a language code"; AUDIO_ARGS+=("$2"); shift ;;
+        --audio-lang=*) AUDIO_ARGS+=("${1#*=}") ;;
         -s|--sub-lang) [ $# -ge 2 ] || die "$1 needs a language code"; SUB_ARGS+=("$2"); shift ;;
         --sub-lang=*) SUB_ARGS+=("${1#*=}") ;;
         --keep-und) KEEP_UND=yes ;;
@@ -104,30 +105,39 @@ while [ $# -gt 0 ]; do
 done
 [ ${#FILES[@]} -gt 0 ] || { usage >&2; exit 1; }
 
-# Codes for --audio-lang, resolved once: "jpn ja<TAB>Japanese".
-LANG_CODES="" LANG_NAME=""
-if [ -n "$LANG_ARG" ]; then
-    line=$("${LOOKUP[@]}" --code "$LANG_ARG") || die "unknown language: $LANG_ARG"
-    LANG_CODES=${line%%$'\t'*}
-    LANG_NAME=${line#*$'\t'}
+# resolve_langs OPTION VALUE...: turns the comma-separated language lists into
+# LANG_CODES ("jpn ja por pt ") and LANG_NAMES ("Japanese, Portuguese").
+resolve_langs() {
+    local opt="$1" list c line
+    shift
+    LANG_CODES="" LANG_NAMES=""
+    IFS=, read -r -a list <<<"$(IFS=,; echo "$*")"
+    for c in "${list[@]}"; do
+        [ -n "$c" ] || continue
+        line=$("${LOOKUP[@]}" --code "$c") || die "unknown language: $c"
+        LANG_CODES+="${line%%$'\t'*} "
+        LANG_NAMES+="${LANG_NAMES:+, }${line#*$'\t'}"
+    done
+    [ -n "$LANG_CODES" ] || die "$opt needs at least one language"
+}
+
+# Audio languages to keep: the original (found per file) unless --audio-lang
+# is given.
+AUDIO_CODES="" AUDIO_NAMES=""
+if [ ${#AUDIO_ARGS[@]} -gt 0 ]; then
+    resolve_langs --audio-lang "${AUDIO_ARGS[@]}"
+    AUDIO_CODES=$LANG_CODES AUDIO_NAMES=$LANG_NAMES
 fi
 
 # Subtitle languages to keep: "eng en" unless --sub-lang is given.
 SUB_CODES="eng en" SUB_NAMES="English"
 if [ ${#SUB_ARGS[@]} -gt 0 ]; then
-    SUB_CODES="" SUB_NAMES=""
-    IFS=, read -r -a sub_list <<<"$(IFS=,; echo "${SUB_ARGS[*]}")"
-    for c in "${sub_list[@]}"; do
-        [ -n "$c" ] || continue
-        line=$("${LOOKUP[@]}" --code "$c") || die "unknown language: $c"
-        SUB_CODES+="${line%%$'\t'*} "
-        SUB_NAMES+="${SUB_NAMES:+, }${line#*$'\t'}"
-    done
-    [ -n "$SUB_CODES" ] || die "--sub-lang needs at least one language"
+    resolve_langs --sub-lang "${SUB_ARGS[@]}"
+    SUB_CODES=$LANG_CODES SUB_NAMES=$LANG_NAMES
 fi
 
 # jq: decides keep/drop per track.
-#   $orig    space-separated ISO 639 codes of the original language
+#   $audio   space-separated ISO 639 codes of the audio languages to keep
 #   $subs    space-separated ISO 639 codes of the subtitle languages to keep
 #   $flagged "yes" to keep exactly the audio tracks flagged as original
 #   $und     "yes" to keep tracks with no language
@@ -143,12 +153,12 @@ JQ_DEFS='
     .properties.flag_commentary == true
     or ((.properties.track_name // "") | test($cre; "i"));
   def keep:
-    ($orig | split(" ") | map(select(. != ""))) as $o
+    ($audio | split(" ") | map(select(. != ""))) as $a
     | if $ncom == "yes" and is_commentary then false
       else
         (if .type == "audio" then
            if $flagged == "yes" then .properties.flag_original == true
-           else is_lang($o) end
+           else is_lang($a) end
          else is_lang($subs | split(" ") | map(select(. != ""))) end)
         or ($und == "yes" and is_und)
       end;
@@ -157,7 +167,7 @@ JQ_DEFS='
 # Prints "id<TAB>type<TAB>lang<TAB>keep<TAB>name" per audio/subtitle track
 # (name last: it may be empty, and read collapses consecutive tabs).
 list_tracks() {
-    jq -r --arg orig "$2" --arg flagged "$3" --arg subs "$SUB_CODES" --arg und "$KEEP_UND" \
+    jq -r --arg audio "$2" --arg flagged "$3" --arg subs "$SUB_CODES" --arg und "$KEEP_UND" \
         --arg ncom "$([ "$KEEP_COMMENTARY" = yes ] && echo no || echo yes)" --arg cre "$COMMENTARY_RE" "$JQ_DEFS"'
       .tracks[] | select(.type == "audio" or .type == "subtitles")
       | [.id, .type, (.properties.language_ietf // .properties.language // "und"),
@@ -180,21 +190,21 @@ process() {
     log "$src"
     log "  subtitles kept: $SUB_NAMES"
 
-    # Decide the original language.
-    local orig="" flagged=no
+    # Decide the audio languages to keep.
+    local audio="" flagged=no
     local n_flagged n_langs
     n_flagged=$(jq '[.tracks[] | select(.type == "audio" and .properties.flag_original == true)] | length' <<<"$info")
     n_langs=$(jq '[.tracks[] | select(.type == "audio")
                    | (.properties.language_ietf // .properties.language // "und")] | unique | length' <<<"$info")
-    if [ -n "$LANG_CODES" ]; then
-        orig=$LANG_CODES
-        log "  original language: $LANG_NAME (--audio-lang)"
+    if [ -n "$AUDIO_CODES" ]; then
+        audio=$AUDIO_CODES
+        log "  audio kept: $AUDIO_NAMES (--audio-lang)"
     elif [ "$n_flagged" -gt 0 ]; then
         flagged=yes
         log "  original language: the track(s) flagged as original in the file"
     elif [ "$n_langs" -le 1 ]; then
         # One language (or no audio): nothing to choose, keep all audio.
-        orig=$(jq -r '[.tracks[] | select(.type == "audio")
+        audio=$(jq -r '[.tracks[] | select(.type == "audio")
                        | (.properties.language_ietf // .properties.language // "und")
                        | split("-")[0]] | unique | join(" ")' <<<"$info")
         log "  single audio language, no lookup needed"
@@ -206,7 +216,7 @@ process() {
             log "  skip: original language unknown; rerun with --audio-lang CODE"
             return 1
         fi
-        orig=$(cut -f1 <<<"$out" | tr '\n' ' ')
+        audio=$(cut -f1 <<<"$out" | tr '\n' ' ')
         log "  original language: $(cut -f2 <<<"$out" | paste -sd, - | sed 's/,/, /g')"
     fi
 
@@ -222,11 +232,11 @@ process() {
             [ "$verdict" = keep ] && sub_keep+=("$id")
         fi
         [ "$verdict" = drop ] && dropped=$((dropped + 1))
-    done < <(list_tracks "$info" "$orig" "$flagged")
+    done < <(list_tracks "$info" "$audio" "$flagged")
 
     if [ "$audio_total" -gt 0 ] && [ ${#audio_keep[@]} -eq 0 ]; then
-        log "  skip: no audio track in the original language; check --audio-lang, or use"
-        log "        --keep-und if that track simply has no language set, or"
+        log "  skip: no audio track in the language(s) to keep; check --audio-lang,"
+        log "        or use --keep-und if that track simply has no language set, or"
         log "        --keep-commentary if the only one is a commentary"
         return 1
     fi

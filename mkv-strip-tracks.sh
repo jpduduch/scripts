@@ -9,7 +9,7 @@
 # --keep-commentary keeps them.
 #
 # The original language comes from, in order:
-#   1. --lang, if given
+#   1. --audio-lang, if given
 #   2. tracks the file itself flags as original (Matroska "original" flag)
 #   3. Wikidata, looked up by the title and year in the file name
 # A file whose audio tracks all share one language needs no lookup.
@@ -58,13 +58,14 @@ Keeps only the original-language audio and the English subtitles, in place,
 and removes commentary tracks (audio and subtitles) even in those languages.
 A FOLDER means the .mkv files directly in it; -r goes into subfolders too.
 
-The original language is taken from --lang, else from tracks the file flags
+The original language is taken from --audio-lang, else from tracks the file flags
 as original, else looked up on Wikidata by the title and year in the file
 name (e.g. "Parasite.2019.1080p.mkv" -> Korean). Files where every audio
 track has the same language need no lookup.
 
 Options:
-  -l, --lang CODE  original language, skipping the lookup (ja, jpn, pt...);
+  -a, --audio-lang CODE
+                   original language, skipping the lookup (ja, jpn, pt...);
                    applies to every file given
   -s, --sub-lang CODES
                    subtitle languages to keep, comma-separated or repeated
@@ -79,15 +80,15 @@ Options:
   -h, --help       this text
 
 A file is skipped (left untouched) when the language cannot be found or no
-audio track is in it; --lang or --keep-und usually sorts that out.
+audio track is in it; --audio-lang or --keep-und usually sorts that out.
 HELP
 }
 
 FILES=()
 while [ $# -gt 0 ]; do
     case "$1" in
-        -l|--lang) [ $# -ge 2 ] || die "$1 needs a language code"; LANG_ARG="$2"; shift ;;
-        --lang=*) LANG_ARG="${1#*=}" ;;
+        -a|--audio-lang) [ $# -ge 2 ] || die "$1 needs a language code"; LANG_ARG="$2"; shift ;;
+        --audio-lang=*) LANG_ARG="${1#*=}" ;;
         -s|--sub-lang) [ $# -ge 2 ] || die "$1 needs a language code"; SUB_ARGS+=("$2"); shift ;;
         --sub-lang=*) SUB_ARGS+=("${1#*=}") ;;
         --keep-und) KEEP_UND=yes ;;
@@ -103,7 +104,7 @@ while [ $# -gt 0 ]; do
 done
 [ ${#FILES[@]} -gt 0 ] || { usage >&2; exit 1; }
 
-# Codes for --lang, resolved once: "jpn ja<TAB>Japanese".
+# Codes for --audio-lang, resolved once: "jpn ja<TAB>Japanese".
 LANG_CODES="" LANG_NAME=""
 if [ -n "$LANG_ARG" ]; then
     line=$("${LOOKUP[@]}" --code "$LANG_ARG") || die "unknown language: $LANG_ARG"
@@ -187,7 +188,7 @@ process() {
                    | (.properties.language_ietf // .properties.language // "und")] | unique | length' <<<"$info")
     if [ -n "$LANG_CODES" ]; then
         orig=$LANG_CODES
-        log "  original language: $LANG_NAME (--lang)"
+        log "  original language: $LANG_NAME (--audio-lang)"
     elif [ "$n_flagged" -gt 0 ]; then
         flagged=yes
         log "  original language: the track(s) flagged as original in the file"
@@ -202,7 +203,7 @@ process() {
         alt=$(jq -r '.container.properties.title // ""' <<<"$info")
         out=$("${LOOKUP[@]}" "$src" ${alt:+--alt "$alt"} 2> >(sed 's/^/  /' >&2)) || rc=$?
         if [ "$rc" -ne 0 ] || [ -z "$out" ]; then
-            log "  skip: original language unknown; rerun with --lang CODE"
+            log "  skip: original language unknown; rerun with --audio-lang CODE"
             return 1
         fi
         orig=$(cut -f1 <<<"$out" | tr '\n' ' ')
@@ -224,7 +225,7 @@ process() {
     done < <(list_tracks "$info" "$orig" "$flagged")
 
     if [ "$audio_total" -gt 0 ] && [ ${#audio_keep[@]} -eq 0 ]; then
-        log "  skip: no audio track in the original language; check --lang, or use"
+        log "  skip: no audio track in the original language; check --audio-lang, or use"
         log "        --keep-und if that track simply has no language set, or"
         log "        --keep-commentary if the only one is a commentary"
         return 1

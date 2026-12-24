@@ -14,6 +14,8 @@
 #      than one disc means the encode is then split into zip volumes, one per
 #      disc, with bd-split.sh; every disc is taken to be the same size.
 #      A video that already fits on that many discs is left alone (exit 3).
+#      An HDR one that does not fit is refused: the blocks would be measured as
+#      if they were SDR, and the HDR metadata could be lost.
 #   3. The HEVC bitrate that fills those discs is worked out from the duration
 #      and the size of the audio/subtitles, which are copied as they are. How
 #      much fits, zip headers included, is bd-split.sh's answer (--payload).
@@ -44,6 +46,8 @@ BD_SPLIT="$SCRIPT_DIR/bd-split.sh"
 
 # shellcheck source=lib/disc-size.sh
 source "$SCRIPT_DIR/lib/disc-size.sh"
+# shellcheck source=lib/hdr.sh
+source "$SCRIPT_DIR/lib/hdr.sh"
 
 DISC=""                # 25 | 50 | 100 | drive, empty: ask
 DEVICE=""
@@ -112,6 +116,9 @@ A video that takes several discs as it is is shrunk to fill one disc fewer;
 split the encode with bd-split.sh afterwards, one volume per disc. Every disc
 is taken to be blank and of the same size.
 
+HDR videos (HDR10, HDR10+, HLG, Dolby Vision) are refused: this script encodes
+and measures SDR only.
+
 Options:
   --disc SIZE    the disc to fill: 25, 50 or 100 (GB); skips the question.
                  "drive" reads the free space of the disc in the drive
@@ -143,6 +150,24 @@ videos_dir() {
 
 probe() {
     ffprobe -v error "$@" -of default=nw=1:nk=1 -- "$VIDEO"
+}
+
+# Stops when VIDEO is HDR, of any kind.
+refuse_hdr() {
+    local vjson frames kind
+    vjson=$(ffprobe -v error -select_streams V:0 -show_streams -of json -- "$VIDEO" |
+        jq -ce '.streams[0]') || die "Cannot read the video stream of $VIDEO."
+    # Only tells HDR10+ from HDR10; the stream alone shows it is HDR.
+    frames=$(hdr_probe_frames "$VIDEO" 2>/dev/null) || frames='{}'
+    kind=$(hdr_kind "$vjson" "$frames") || die "Cannot tell whether $VIDEO is HDR."
+    case $kind in
+        sdr) return 0 ;;
+        hdr10) kind=HDR10 ;;
+        hdr10plus) kind=HDR10+ ;;
+        hlg) kind=HLG ;;
+        dolbyvision) kind="Dolby Vision" ;;
+    esac
+    die "${VIDEO##*/} is HDR ($kind); this script encodes SDR only. Nothing was encoded."
 }
 
 duration_of() { ffprobe -v error -show_entries format=duration -of csv=p=0 -- "$1"; }
@@ -518,8 +543,8 @@ choose_preset() {
     if ! nvenc_works; then
         log "No working NVENC here; x265 $NO_NVENC_FALLBACK takes its place."
         options=(slow "$NO_NVENC_FALLBACK")
-    elif ! has_vmaf || ! command -v jq >/dev/null; then
-        log "NVENC by blocks needs libvmaf in ffmpeg and jq; it is left out."
+    elif ! has_vmaf; then
+        log "NVENC by blocks needs libvmaf in ffmpeg; it is left out."
         options=(slow nvenc)
     fi
     local burn_note=''
@@ -650,7 +675,7 @@ parse_args() {
 
 preflight() {
     local bin caps
-    for bin in ffmpeg ffprobe awk timeout; do
+    for bin in ffmpeg ffprobe awk timeout jq; do
         command -v "$bin" >/dev/null || die "Missing command: $bin"
     done
     [[ $DISC != drive || -x $BD_BURN ]] || die "bd-burn.sh is missing next to this script: $BD_BURN"
@@ -664,7 +689,6 @@ preflight() {
     fi
     if [[ $FORCE_PRESET == blocks ]]; then
         has_vmaf || die "NVENC by blocks needs an ffmpeg with libvmaf."
-        for bin in jq realpath; do command -v "$bin" >/dev/null || die "Missing command: $bin"; done
     fi
 }
 
@@ -698,6 +722,7 @@ main() {
         fi
         exit "$ALREADY_FITS"
     fi
+    refuse_hdr
     payload=$("$BD_SPLIT" "${SPLIT_ARGS[@]}" --payload "$DISCS") ||
         die "Cannot work out how much fits on $DISCS discs."
 

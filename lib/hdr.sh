@@ -1,6 +1,7 @@
-# hdr.sh - HDR10 helpers for mkv-shrink.sh: detection, static metadata, the
-# encoder and mkvpropedit arguments that carry it, and the PU21 filter that
-# puts HDR frames on a scale VMAF can measure. Sourced, never executed.
+# hdr.sh - HDR10 helpers for mkv-shrink.sh: detection (bd-encode.sh uses it
+# too), static metadata, the encoder and mkvpropedit arguments that carry it,
+# and the PU21 filter that puts HDR frames on a scale VMAF can measure.
+# Sourced, never executed.
 #
 # Pure functions: they read ffprobe JSON given as strings and print; nothing
 # is changed. Needs jq (and ffmpeg for hdr_probe_frames, hdr_cambi_supported).

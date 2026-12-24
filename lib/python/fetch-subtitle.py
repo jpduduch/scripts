@@ -285,10 +285,16 @@ def identify(movie: Path, root: Path | None) -> tuple[Video, list[str]]:
         video.year = min(video.year) if isinstance(video, Episode) else None
     titles = path_titles(movie, root, isinstance(video, Episode)) if root else []
     refine(video, refiners=REFINERS)  # failures are just logged
-    what = getattr(video, "title", None) or getattr(video, "series", None) or movie.stem
-    year = getattr(video, "year", None)
-    eprint(f"  identified as: {what}{f' ({year})' if year else ''}")
-    known = sanitize(video.series if isinstance(video, Episode) else video.title)
+    is_episode = isinstance(video, Episode)
+    what = video.series if is_episode else video.title
+    if video.year:
+        what += f" ({video.year})"
+    if is_episode:
+        what += f" S{video.season:02d}" + "".join(f"E{n:02d}" for n in video.episodes)
+        if video.title:
+            what += f" - {video.title}"
+    eprint(f"  identified as {'episode' if is_episode else 'movie'}: {what}")
+    known = sanitize(video.series if is_episode else video.title)
     return video, [t for t in titles if sanitize(t) != known]
 
 
@@ -1030,7 +1036,7 @@ def fetch(job: Job, pool: ProviderPool, lang: Language, opts,
             if isinstance(sub, FolderSubtitle):
                 eprint(f"  - {sub.info}")
             else:
-                eprint(f"  - {label} (score {score}/{max_score}{hash_note})")
+                eprint(f"  - {sub.info}\n    {label} (score {score}/{max_score}{hash_note})")
 
             raw = tmpdir / f"cand{tried}.srt"
             raw.write_bytes(sub.content)

@@ -58,6 +58,8 @@ SPLIT=""        # 1 split files to fill the discs (sequential only), empty: ask
 
 SCRIPT_DIR=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
 BD_SPLIT="$SCRIPT_DIR/bd-split.sh"
+# shellcheck source=lib/disc-size.sh
+source "$SCRIPT_DIR/lib/disc-size.sh"
 # Split files are kept here, inside FOLDER (never packed), with a list of
 # their volumes for undo.
 ORIG_DIR_NAME=.split-originals
@@ -69,14 +71,8 @@ MIN_PART=$((1024 * 1024 * 1024))
 # What bd-split.sh reckons for the zip's own headers.
 ZIP_OVERHEAD=$((1024 * 1024))
 
-# Capacities in bytes: the 2048-byte sectors a blank BD-R holds.
-CAP_SL=$((12219392 * 2048))   # 25 GB, single layer
-CAP_DL=$((24438784 * 2048))   # 50 GB, dual layer
-CAP_XL=$((48878592 * 2048))   # 100 GB, BDXL triple layer
 SECTOR=2048
-# Kept free for the ISO 9660/Joliet filesystem: what bd-burn.sh and
-# bd-split.sh set aside, plus a directory record and rounding per file.
-FS_RESERVE=$((32 * 1024 * 1024))
+# A directory record and rounding, per file.
 PER_FILE=$((2 * SECTOR))
 
 log() { printf '[bd-pack] %s\n' "$*" >&2; }
@@ -214,22 +210,6 @@ unpack() {
 }
 
 # ------------------------------------------------------------------- pack
-
-choose_capacity() {
-    echo "Which Blu-ray disc?" >&2
-    echo "  1) 25 GB  - single layer" >&2
-    echo "  2) 50 GB  - dual layer" >&2
-    echo "  3) 100 GB - BDXL (triple layer)" >&2
-    while :; do
-        case $(ask "Choice [1-3]: ") in
-            1) CAP=$CAP_SL; CAP_NAME="25 GB single layer"; break ;;
-            2) CAP=$CAP_DL; CAP_NAME="50 GB dual layer"; break ;;
-            3) CAP=$CAP_XL; CAP_NAME="100 GB BDXL"; break ;;
-            *) echo "Please type 1, 2 or 3." >&2 ;;
-        esac
-    done
-    USABLE=$((CAP - FS_RESERVE))
-}
 
 choose_order() {
     local n=2

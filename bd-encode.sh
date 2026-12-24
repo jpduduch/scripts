@@ -1,25 +1,27 @@
 #!/usr/bin/env bash
 #
-# bd-encode.sh - shrinks a video just enough to fill the disc in the optical
-# drive, as 10-bit HEVC, choosing the least destructive encoder that lets the
-# whole job (encode, then burn and verify) finish within a time window.
-# Linux (Fedora/GNOME) only.
+# bd-encode.sh - shrinks a video just enough to fill a Blu-ray disc, as 10-bit
+# HEVC, choosing the least destructive encoder that finishes within a time
+# window. The encode is written to the hard drive; nothing is burned and no
+# disc is needed. Linux (Fedora/GNOME) only.
 #
-#   1. The disc's free space is read (via bd-burn.sh). No writable disc: stop.
+#   1. Asks the disc size: 25, 50 or 100 GB (or --disc). With --disc drive the
+#      free space of the disc in the optical drive is read instead (via
+#      bd-burn.sh), and the time window also covers burning and verifying it:
+#      that is how bd-overnight.sh, which burns right after, runs this.
 #   2. The number of discs is chosen: one fewer than the video takes as it is
 #      (so a 2-disc video goes onto 1, a 4-disc one onto 3), or --discs. More
 #      than one disc means the encode is then split into zip volumes, one per
-#      disc, with bd-split.sh; every disc is taken to match the one in the drive.
+#      disc, with bd-split.sh; every disc is taken to be the same size.
 #      A video that already fits on that many discs is left alone (exit 3).
 #   3. The HEVC bitrate that fills those discs is worked out from the duration
 #      and the size of the audio/subtitles, which are copied as they are. How
 #      much fits, zip headers included, is bd-split.sh's answer (--payload).
 #   4. Each encoder is timed on a short clip of the film. Least destructive
 #      first: x265 slow, then NVENC by blocks, then plain NVENC (the GPU); the
-#      first one projected to finish within the window, burn time included, is
-#      used. If none does, plain NVENC is used anyway; without a working NVENC,
-#      x265 medium.
-#      NVENC by blocks cuts the film at shot changes into ~3-minute blocks,
+#      first one projected to finish within the window is used. If none does,
+#      plain NVENC is used anyway; without a working NVENC, x265 medium.
+#      NVENC by blocks cuts the film at shot changes into ~1-minute blocks,
 #      measures each one (VMAF against the original) at a few quality levels,
 #      and gives each block the level that brings its worst 2-second stretch to
 #      one common loss, the lowest the disc allows. Plain NVENC at the same
@@ -40,6 +42,10 @@ SCRIPT_DIR=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
 BD_BURN="$SCRIPT_DIR/bd-burn.sh"
 BD_SPLIT="$SCRIPT_DIR/bd-split.sh"
 
+# shellcheck source=lib/disc-size.sh
+source "$SCRIPT_DIR/lib/disc-size.sh"
+
+DISC=""                # 25 | 50 | 100 | drive, empty: ask
 DEVICE=""
 HOURS=8
 DISCS=""
@@ -59,9 +65,10 @@ PROBE_MAX_SECONDS=90
 # Timing a short clip is a rough guide; pad the projection.
 PROJECTION_PAD=1.10
 
-# NVENC by blocks: block length, the CQ levels every block is measured at, the
-# range the fit may move in, and how many frames VMAF looks at (1 in N).
-BLOCK_SECONDS=180
+# NVENC by blocks: block length (the same as mkv-shrink.sh), the CQ levels
+# every block is measured at, the range the fit may move in, and how many
+# frames VMAF looks at (1 in N).
+BLOCK_SECONDS=60
 BLOCK_GRID=(15 21 27)
 BLOCK_Q_MIN=8
 BLOCK_Q_MAX=40
@@ -90,11 +97,12 @@ usage() {
     cat <<HELP
 Usage: ${0##*/} [options] VIDEO
 
-Shrinks VIDEO just enough to fill the disc in the drive, as 10-bit HEVC, and
-prints the path of the encode. Audio and subtitles are copied as they are.
-The encoder is the least destructive one that lets the encode plus the burn
-finish within --hours, each timed on a short clip first: x265 slow, else NVENC
-by blocks (each ~3-minute block measured against the original, so the hardest
+Shrinks VIDEO just enough to fill a Blu-ray disc, as 10-bit HEVC, writes it to
+the hard drive and prints its path. Asks the disc size (25, 50 or 100 GB); no
+disc is needed and nothing is burned. Audio and subtitles are copied as they
+are. The encoder is the least destructive one that lets the encode finish
+within --hours, each timed on a short clip first: x265 slow, else NVENC
+by blocks (each ~1-minute block measured against the original, so the hardest
 scenes keep the bits they need), else plain NVENC.
 
 NVENC by blocks keeps its work in ~/Videos/temp/.NAME.chunks/, so an
@@ -102,13 +110,17 @@ interrupted run picks up at the block it was on.
 
 A video that takes several discs as it is is shrunk to fill one disc fewer;
 split the encode with bd-split.sh afterwards, one volume per disc. Every disc
-is taken to be blank and the same size as the one in the drive.
+is taken to be blank and of the same size.
 
 Options:
-  --device DEV   optical drive (default: /dev/sr0, else the first /dev/sr*);
-                 stdio:/path/file.iso uses an image file instead (testing)
+  --disc SIZE    the disc to fill: 25, 50 or 100 (GB); skips the question.
+                 "drive" reads the free space of the disc in the drive
+                 instead, and --hours then covers burning it too
+  --device DEV   the drive to read, implies --disc drive (default: /dev/sr0,
+                 else the first /dev/sr*); stdio:/path/file.iso uses an image
+                 file instead (testing)
   --discs N      fill N discs (default: one fewer than VIDEO takes as it is)
-  --hours H      time window for encode + burn, from now (default $HOURS)
+  --hours H      time window for the encode, from now (default $HOURS)
   --preset NAME  skip the choice: an x265 preset (slow, medium, ...), blocks
                  (NVENC by blocks) or nvenc (plain NVENC)
   --output FILE  where the encode goes (default ~/Videos/temp/NAME.bd.mkv)
@@ -499,7 +511,7 @@ projected_seconds() {
 }
 
 # Sets PRESET: the first of the options, least destructive first, whose encode
-# plus burn ends within the window; else the last one, late.
+# (plus burn, with --disc drive) ends within the window; else the last one, late.
 choose_preset() {
     local option secs done_at
     local -a options=("${AUTO_OPTIONS[@]}")
@@ -510,7 +522,9 @@ choose_preset() {
         log "NVENC by blocks needs libvmaf in ffmpeg and jq; it is left out."
         options=(slow nvenc)
     fi
-    log "Window: everything done by $(date -d "@$WINDOW_END" '+%a %d/%m %H:%M') (burn and verify ~$(hms "$BURN_SECONDS"))."
+    local burn_note=''
+    (( BURN_SECONDS == 0 )) || burn_note=" (burn and verify ~$(hms "$BURN_SECONDS"))"
+    log "Window: everything done by $(date -d "@$WINDOW_END" '+%a %d/%m %H:%M')$burn_note."
     log "Timing each option on a ${PROBE_CLIP_SECONDS}s clip (up to ${PROBE_MAX_SECONDS}s each)..."
     local chosen='' last=''
     for option in "${options[@]}"; do
@@ -545,7 +559,7 @@ choose_preset() {
 # The encode size that fills N discs, with the safety margin.
 target_for() {
     local payload
-    payload=$("$BD_SPLIT" "${DEV_ARGS[@]}" --payload "$1") ||
+    payload=$("$BD_SPLIT" "${SPLIT_ARGS[@]}" --payload "$1") ||
         die "Cannot work out how much fits on $1 disc(s)."
     awk -v p="$payload" -v s="$SIZE_SAFETY_PERMILLE" 'BEGIN { printf "%d", p * (1 - s / 1000) }'
 }
@@ -559,7 +573,7 @@ kbps_for() {
 show_plan() {
     local needed=$1 copied=$2 target=$3 n t kbps mark last i
     local -a sizes=()
-    VOLUME=$("$BD_SPLIT" "${DEV_ARGS[@]}" --payload 1) || die "Cannot read the disc size."
+    VOLUME=$("$BD_SPLIT" "${SPLIT_ARGS[@]}" --payload 1) || die "Cannot read the disc size."
     log "${VIDEO##*/} is $(human "$(stat -c %s -- "$VIDEO")"), $(human "$copied") of it audio/subtitles (copied as-is): $needed discs as it is."
     for ((n = needed - 1; n >= 1 && n >= needed - PLAN_ROWS; n--)); do
         if (( n == DISCS )); then t=$target; else t=$(target_for "$n"); fi
@@ -582,6 +596,22 @@ show_plan() {
     log "Plan: ~$(human "$target") on $DISCS discs (${joined//+/ + }), video ${VIDEO_KBPS} kb/s; split with bd-split.sh."
 }
 
+# Sets SPLIT_ARGS, what tells bd-split.sh how much one disc holds: the size
+# asked for, or the disc in the drive.
+choose_disc() {
+    local free
+    if [[ $DISC == drive ]]; then
+        SPLIT_ARGS=()
+        [[ -z $DEVICE ]] || SPLIT_ARGS=(--device "$DEVICE")
+        free=$("$BD_BURN" --free "${SPLIT_ARGS[@]}") || die "No writable disc in the drive."
+        log "Disc free space: $(human "$free")."
+        return 0
+    fi
+    if [[ -n $DISC ]]; then set_capacity "$DISC"; else choose_capacity; fi
+    SPLIT_ARGS=(--size "$USABLE")
+    log "Disc: $CAP_NAME, $(human "$USABLE") usable."
+}
+
 # ------------------------------------------------------------------- main
 
 parse_args() {
@@ -589,10 +619,10 @@ parse_args() {
     while [[ $# -gt 0 ]]; do
         case $1 in
             -h|--help) usage; exit 0 ;;
-            --device|--discs|--hours|--preset|--output)
+            --disc|--device|--discs|--hours|--preset|--output)
                 [[ $# -ge 2 && -n $2 ]] || die "Missing value for $1."
                 case $1 in
-                    --device) DEVICE=$2 ;; --discs) DISCS=$2 ;; --hours) HOURS=$2 ;;
+                    --disc) DISC=$2 ;; --device) DEVICE=$2 ;; --discs) DISCS=$2 ;; --hours) HOURS=$2 ;;
                     --preset) FORCE_PRESET=$2 ;; --output) OUTPUT=$2 ;;
                 esac
                 shift 2 ;;
@@ -604,6 +634,12 @@ parse_args() {
     [[ -n $VIDEO ]] || { usage >&2; exit 1; }
     [[ -f $VIDEO ]] || die "Not a file: $VIDEO"
     VIDEO=$(realpath -- "$VIDEO")
+    [[ -z $DEVICE || -n $DISC ]] || DISC=drive
+    case $DISC in
+        ''|25|50|100|drive) ;;
+        *) die "--disc wants 25, 50, 100 or drive." ;;
+    esac
+    [[ -z $DEVICE || $DISC == drive ]] || die "--device goes with --disc drive, not --disc $DISC."
     [[ $HOURS =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--hours wants a number, e.g. 8 or 6.5"
     [[ -z $DISCS || $DISCS =~ ^[1-9][0-9]*$ ]] || die "--discs wants a number of discs, e.g. 3"
     if [[ -n $FORCE_PRESET && $FORCE_PRESET != nvenc && $FORCE_PRESET != blocks &&
@@ -617,7 +653,7 @@ preflight() {
     for bin in ffmpeg ffprobe awk timeout; do
         command -v "$bin" >/dev/null || die "Missing command: $bin"
     done
-    [[ -x $BD_BURN ]] || die "bd-burn.sh is missing next to this script: $BD_BURN"
+    [[ $DISC != drive || -x $BD_BURN ]] || die "bd-burn.sh is missing next to this script: $BD_BURN"
     [[ -x $BD_SPLIT ]] || die "bd-split.sh is missing next to this script: $BD_SPLIT"
     # Captured first: grep -q quitting early would SIGPIPE ffmpeg under pipefail.
     caps=$(ffmpeg -hide_banner -encoders 2>/dev/null) || caps=''
@@ -633,8 +669,6 @@ preflight() {
 }
 
 main() {
-    local start
-    start=$(now)
     parse_args "$@"
     # An encode runs for hours; GNOME would suspend an idle machine meanwhile.
     if [[ -z ${BD_INHIBITED:-} && $ESTIMATE_ONLY == no ]] &&
@@ -643,20 +677,15 @@ main() {
             --why="Encoding a video for a disc" bash "${BASH_SOURCE[0]}" "$@"
     fi
     preflight
-    WINDOW_END=$(awk -v s="$start" -v h="$HOURS" 'BEGIN { printf "%d", s + h * 3600 }')
-
-    local -a dev=()
-    [[ -z $DEVICE ]] || dev=(--device "$DEVICE")
-    DEV_ARGS=("${dev[@]}")
-    local free
-    free=$("$BD_BURN" --free "${dev[@]}") || die "No writable disc in the drive."
-    log "Disc free space: $(human "$free")."
+    choose_disc
+    # Counted from the answer, not from when the question came up.
+    WINDOW_END=$(awk -v s="$(now)" -v h="$HOURS" 'BEGIN { printf "%d", s + h * 3600 }')
 
     [[ $(probe -select_streams V:0 -show_entries stream=codec_type) == video ]] ||
         die "No video stream in $VIDEO."
     local name=${VIDEO##*/} stem needed payload
     stem=${name%.*}
-    needed=$("$BD_SPLIT" "${dev[@]}" --discs-needed "$VIDEO") ||
+    needed=$("$BD_SPLIT" "${SPLIT_ARGS[@]}" --discs-needed "$VIDEO") ||
         die "Cannot work out how many discs $name takes."
     if [[ -z $DISCS ]]; then
         DISCS=$((needed > 1 ? needed - 1 : 1))
@@ -669,7 +698,7 @@ main() {
         fi
         exit "$ALREADY_FITS"
     fi
-    payload=$("$BD_SPLIT" "${dev[@]}" --payload "$DISCS") ||
+    payload=$("$BD_SPLIT" "${SPLIT_ARGS[@]}" --payload "$DISCS") ||
         die "Cannot work out how much fits on $DISCS discs."
 
     DURATION=$(duration_of "$VIDEO")
@@ -706,9 +735,12 @@ main() {
     show_plan "$needed" "$copied" "$target"
     (( VIDEO_KBPS >= MIN_VIDEO_KBPS )) ||
         die "That leaves only ${VIDEO_KBPS} kb/s for the picture; too little to be worth it."
-    # Only the first disc burns unattended; the rest wait for someone to swap
-    # discs, so the window counts the split and that one disc.
-    if (( DISCS == 1 )); then
+    # A burn follows only when the disc is in the drive. Only the first disc
+    # burns unattended; the rest wait for someone to swap discs, so the window
+    # counts the split and that one disc.
+    if [[ $DISC != drive ]]; then
+        BURN_SECONDS=0
+    elif (( DISCS == 1 )); then
         BURN_SECONDS=$((2 * target / BURN_BYTES_PER_SEC + BURN_FIXED_SECONDS))
     else
         BURN_SECONDS=$((target / SPLIT_BYTES_PER_SEC +
@@ -735,7 +767,7 @@ main() {
         encode "$PRESET" "$OUTPUT"
     fi
     (( DISCS == 1 )) ||
-        log "Fills $DISCS discs once split: bd-split.sh ${dev[*]} '$OUTPUT', then bd-burn.sh --each on the volumes."
+        log "Fills $DISCS discs once split: bd-split.sh ${SPLIT_ARGS[*]} '$OUTPUT', then bd-burn.sh --each on the volumes."
     printf '%s\n' "$OUTPUT"
 }
 

@@ -269,7 +269,7 @@ main() {
     local hours_left
     hours_left=$(awk -v s="$start" -v h="$HOURS" -v n="$(now)" \
         'BEGIN { l = (s + h * 3600 - n) / 3600; printf "%.3f", (l > 0 ? l : 0) }')
-    local -a encode_args=("${dev[@]}" --hours "$hours_left")
+    local -a encode_args=(--disc drive "${dev[@]}" --hours "$hours_left")
     [[ -z $PRESET ]] || encode_args+=(--preset "$PRESET")
     [[ -z $DISCS ]] || encode_args+=(--discs "$DISCS")
     local encoded rc=0 discs

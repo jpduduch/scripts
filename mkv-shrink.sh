@@ -256,14 +256,10 @@ if [ -z "${MKV_SHRINK_INHIBITED:-}" ] && [ "$DRY_RUN" = no ] && command -v syste
         --why="Re-encoding videos" bash "${BASH_SOURCE[0]}" "${ORIG_ARGS[@]}"
 fi
 
-# Fewer threads would not make it quiet: the turbo clocks the cores left
-# higher, and 4 threads ran as hot as 12 (99 C on an i7-10750H; 60 C with the
-# power-saver profile). Held until this script ends and the pipe closes.
 if [ "$NIGHT" = yes ] && [ "$DRY_RUN" = no ]; then
-    coproc NIGHT_HOLD { exec /usr/bin/python3 "$SCRIPT_DIR/lib/power-saver-hold.py" 2>&1; }
-    read -r reply <&"${NIGHT_HOLD[0]}" || reply="no answer"
-    [ "$reply" = ok ] || die "--night cannot hold the power-saver profile: $reply (needs python3-gobject and tuned-ppd or power-profiles-daemon)"
-    log "night mode: power-saver profile while this runs"
+    # shellcheck source=lib/night.sh
+    . "$SCRIPT_DIR/lib/night.sh"
+    night_hold mkv-shrink || exit 1
 fi
 
 LOGDIR=$(mktemp -d -t mkv-shrink.XXXXXX) || die "cannot make a temporary folder"

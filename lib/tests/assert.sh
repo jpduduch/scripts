@@ -5,6 +5,7 @@
 #   assert_ok MSG CMD...       CMD must succeed
 #   assert_fail MSG CMD...     CMD must fail
 #   assert_contains HAYSTACK NEEDLE MSG
+#   holds, wait_holds N        how many programs hold a power profile (--night)
 #   t_done                     prints "N passed, M failed"; exit 1 if any failed
 
 T_PASS=0
@@ -41,6 +42,11 @@ assert_contains() {
         *) _t_bad "$3" "[$2] not found in: $(printf '%s' "$1" | tail -c 600)" ;;
     esac
 }
+
+# How many programs hold a power profile now.
+holds() { busctl --system get-property org.freedesktop.UPower.PowerProfiles /org/freedesktop/UPower/PowerProfiles org.freedesktop.UPower.PowerProfiles ActiveProfileHolds | awk '{ print $2 }'; }
+# wait_holds N: up to 10 s for the holds to be N; prints what they are.
+wait_holds() { local k; for ((k = 0; k < 50; k++)); do [ "$(holds)" = "$1" ] && break; sleep 0.2; done; holds; }
 
 t_done() {
     printf '%d passed, %d failed\n' "$T_PASS" "$T_FAIL"

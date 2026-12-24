@@ -48,6 +48,8 @@ BD_SPLIT="$SCRIPT_DIR/bd-split.sh"
 source "$SCRIPT_DIR/lib/disc-size.sh"
 # shellcheck source=lib/hdr.sh
 source "$SCRIPT_DIR/lib/hdr.sh"
+# shellcheck source=lib/night.sh
+source "$SCRIPT_DIR/lib/night.sh"
 
 DISC=""                # 25 | 50 | 100 | drive, empty: ask
 DEVICE=""
@@ -56,6 +58,7 @@ DISCS=""
 FORCE_PRESET=""
 OUTPUT=""
 ESTIMATE_ONLY=no
+NIGHT=no               # --night: the machine's power-saver profile while it runs
 
 # Least destructive first. x265 beyond slow takes days on a 4K film for no
 # visible gain at the light compression a disc needs, so it is not offered.
@@ -131,6 +134,11 @@ Options:
   --preset NAME  skip the choice: an x265 preset (slow, medium, ...), blocks
                  (NVENC by blocks) or nvenc (plain NVENC)
   --output FILE  where the encode goes (default ~/Videos/temp/NAME.bd.mkv)
+  --night        quiet: hold the system's power-saver profile (no turbo, low
+                 clock) while this runs; the previous one comes back at the
+                 end. CPU work takes ~3x longer, and the encoders are timed at
+                 that speed, so x265 slow may no longer fit in --hours and the
+                 GPU be chosen instead: raise --hours to keep it
   --estimate     time the encoders and show the choice, then stop
   -h, --help     this text
 
@@ -652,6 +660,7 @@ parse_args() {
                 esac
                 shift 2 ;;
             --estimate) ESTIMATE_ONLY=yes; shift ;;
+            --night) NIGHT=yes; shift ;;
             -*) die "Unknown option: $1 (see --help)." ;;
             *) [[ -z $VIDEO ]] || die "Give one video only."; VIDEO=$1; shift ;;
         esac
@@ -775,6 +784,9 @@ main() {
     # x265 stats and timing scratch go on the same disk as the videos.
     WORK=$(mktemp -d "$temp_dir/.bd-encode.XXXXXX")
     trap 'rm -rf -- "$WORK"' EXIT
+
+    # Before the encoders are timed: they must be timed at the speed they get.
+    [[ $NIGHT == no ]] || night_hold bd-encode || exit 1
 
     if [[ -n $FORCE_PRESET ]]; then
         PRESET=$FORCE_PRESET

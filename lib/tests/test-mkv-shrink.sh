@@ -62,11 +62,6 @@ t_sdr_baseline() {
 
 # The secant search's decisions, on made-up tries ("Q ratio verdict"): no
 # encoding. sn MIN MAX SLOPE LAST TRIES...
-# How many programs hold a power profile now.
-holds() { busctl --system get-property org.freedesktop.UPower.PowerProfiles /org/freedesktop/UPower/PowerProfiles org.freedesktop.UPower.PowerProfiles ActiveProfileHolds | awk '{ print $2 }'; }
-# wait_holds N: up to 10 s for the holds to be N; prints what they are.
-wait_holds() { local k; for ((k = 0; k < 50; k++)); do [ "$(holds)" = "$1" ] && break; sleep 0.2; done; holds; }
-
 t_night() {
     fixture sdr
     local before pid

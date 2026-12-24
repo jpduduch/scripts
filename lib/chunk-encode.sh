@@ -178,7 +178,10 @@ ce_score() {
     # a temporary file with a plain name first, then moved beside the video.
     vlog=$(mktemp "${TMPDIR:-/tmp}/ce-vmaf.XXXXXX") || return 1
     case $vlog in *[!A-Za-z0-9/._-]*) rm -f -- "$vlog"; vlog=$(mktemp /tmp/ce-vmaf.XXXXXX) || return 1 ;; esac
-    cut="trim=end_frame=$CE_LEN,setpts=N/FRAME_RATE/TB"
+    # One tick a frame, the same clock on both sides. Each side's own (a
+    # millisecond in Matroska, finer in MP4) would round the times apart, and
+    # frames would be compared with their neighbours.
+    cut="trim=end_frame=$CE_LEN,settb=1/25,setpts=N"
     if [ -z "$CE_CAMBI_EOTF" ]; then
         graph="[0:v]$cut,$CE_SCORE_PREP[d];[1:v]$cut,$CE_SCORE_PREP[r];[d][r]libvmaf=${model}n_threads=$THREADS:n_subsample=$CE_MEASURE_EVERY:feature=name=cambi:log_fmt=json:log_path=$vlog"
         quiet "$CE_FFMPEG" -nostdin -v error "${d_in[@]}" "${CE_IN[@]}" -lavfi "$graph" \

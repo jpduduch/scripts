@@ -120,7 +120,7 @@ THREADS=$(nproc)
 MODEL=""
 [ "$VHEIGHT" -le 1440 ] || MODEL="model='version=vmaf_4k_v0.6.1':"
 if awk -v s="$START" 'BEGIN { exit !(s > 0) }'; then IN=(-ss "$START" -i "$SRC"); else IN=(-i "$SRC"); fi
-CUT="trim=end_frame=$LEN,setpts=N/FRAME_RATE/TB"
+CUT="trim=end_frame=$LEN,settb=1/25,setpts=N"
 # The stretch window, as ce_try: CE_STRETCH_SECONDS (2) of scored frames.
 WIN=$(awk -v f="$FPS" -v m="$EVERY" 'BEGIN { w = int(f * 2 / m + 0.5); print (w < 1 ? 1 : w) }')
 

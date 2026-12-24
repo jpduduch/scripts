@@ -62,6 +62,29 @@ t_sdr_baseline() {
 
 # The secant search's decisions, on made-up tries ("Q ratio verdict"): no
 # encoding. sn MIN MAX SLOPE LAST TRIES...
+# How many programs hold a power profile now.
+holds() { busctl --system get-property org.freedesktop.UPower.PowerProfiles /org/freedesktop/UPower/PowerProfiles org.freedesktop.UPower.PowerProfiles ActiveProfileHolds | awk '{ print $2 }'; }
+# wait_holds N: up to 10 s for the holds to be N; prints what they are.
+wait_holds() { local k; for ((k = 0; k < 50; k++)); do [ "$(holds)" = "$1" ] && break; sleep 0.2; done; holds; }
+
+t_night() {
+    fixture sdr
+    local before pid
+    before=$(holds)
+    # Killed outright: the profile is still given back.
+    # (On its own copy: an orphaned ffmpeg may still be writing there.)
+    mkdir "$W/killed" && cp -- "$W/sdr.mkv" "$W/killed/"
+    bash "$SHRINK" --night --block-seconds 5 "$W/killed/sdr.mkv" >"$W/killed/log" 2>&1 &
+    pid=$!
+    assert_eq "$((before + 1))" "$(wait_holds "$((before + 1))")" "night: profile held while running"
+    kill -9 "$pid"; wait "$pid" 2>/dev/null
+    assert_eq "$before" "$(wait_holds "$before")" "night: profile given back after kill -9"
+    shrink --night --block-seconds 5 "$W/sdr.mkv"
+    assert_eq 0 "$RC" "night: exit 0"
+    assert_eq "$SDR_BASELINE_QS" "$(qs_of "$W/sdr.mkv")" "night: same CQs as without it"
+    assert_eq "$before" "$(wait_holds "$before")" "night: profile given back at the end"
+}
+
 t_secant_next() {
     sn() { local a=$1 b=$2 c=$3 d=$4; shift 4; echo $(printf '%s\n' "$@" | (. "$HERE/../chunk-encode.sh"; ce_secant_next "$a" "$b" "$c" "$d")); }
     assert_eq "try 23 20" "$(sn 4 32 0.2 20 '20 0.5 pass')" "secant: first step up, from the slope"

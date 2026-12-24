@@ -84,6 +84,7 @@ PRESET_SET=no
 RECURSIVE=no
 DRY_RUN=no
 HDR=no                 # --hdr: HDR10 files are encoded (as HDR10)
+NIGHT=no               # --night: the machine's power-saver profile while it runs
 DROP_DYNAMIC=no        # --drop-dynamic: Dolby Vision / HDR10+ lose that layer
 TMP_SUFFIX=.shrink-tmp.mkv
 DURATION_TOLERANCE=${MKV_SHRINK_DURATION_TOLERANCE:-2}   # seconds; the tests set it negative to fail the check
@@ -172,6 +173,11 @@ HDR:
 
 Other:
   -r, --recursive    also go into subfolders
+  --night            quiet: hold the system's power-saver profile (no turbo,
+                     low clock) while this runs; the previous one comes back
+                     at the end. Same result, but the measuring takes ~3x
+                     longer. A file started without it can be resumed with
+                     it, and the other way round
   -n, --dry-run      show the blocks each file would get, change nothing
   -h, --help         this text
 
@@ -198,6 +204,7 @@ while [ $# -gt 0 ]; do
         --x265) ENCODER=x265 ;;
         --hdr) HDR=yes ;;
         --drop-dynamic) DROP_DYNAMIC=yes ;;
+        --night) NIGHT=yes ;;
         -r|--recursive) RECURSIVE=yes ;;
         -n|--dry-run) DRY_RUN=yes ;;
         -h|--help) usage; exit 0 ;;
@@ -247,6 +254,16 @@ fi
 if [ -z "${MKV_SHRINK_INHIBITED:-}" ] && [ "$DRY_RUN" = no ] && command -v systemd-inhibit >/dev/null; then
     MKV_SHRINK_INHIBITED=1 exec systemd-inhibit --what=sleep:idle --who=mkv-shrink \
         --why="Re-encoding videos" bash "${BASH_SOURCE[0]}" "${ORIG_ARGS[@]}"
+fi
+
+# Fewer threads would not make it quiet: the turbo clocks the cores left
+# higher, and 4 threads ran as hot as 12 (99 C on an i7-10750H; 60 C with the
+# power-saver profile). Held until this script ends and the pipe closes.
+if [ "$NIGHT" = yes ] && [ "$DRY_RUN" = no ]; then
+    coproc NIGHT_HOLD { exec /usr/bin/python3 "$SCRIPT_DIR/lib/power-saver-hold.py" 2>&1; }
+    read -r reply <&"${NIGHT_HOLD[0]}" || reply="no answer"
+    [ "$reply" = ok ] || die "--night cannot hold the power-saver profile: $reply (needs python3-gobject and tuned-ppd or power-profiles-daemon)"
+    log "night mode: power-saver profile while this runs"
 fi
 
 LOGDIR=$(mktemp -d -t mkv-shrink.XXXXXX) || die "cannot make a temporary folder"

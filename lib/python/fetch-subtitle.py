@@ -15,6 +15,12 @@
    subliminal providers (OpenSubtitles.com, Podnapisi, Gestdown, ...).
    Candidates are ranked by subliminal's score; a hash match means the
    subtitle was made for this exact file.
+   For videos found inside a folder argument, the names of the folders, from
+   that folder down, are searched too ("Star Wars/A New Hope.mkv" is also
+   searched as "Star Wars A New Hope"). Sites may number a series' seasons
+   differently, so a subtitle is also checked by episode title against the
+   other episodes in the folder: one made for another episode is not used,
+   and a doubtful one is saved beside the video, never embedded.
 3. Downloads the best candidate and runs ffsubsync on it. The reference is
    the timing of the movie's own image subtitles (Blu-ray PGS) when it has
    any, since those match this exact cut and framerate; otherwise the audio.
@@ -42,9 +48,11 @@ or from ~/.config/fetch-subtitle/opensubtitles.conf (chmod 600):
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -54,6 +62,7 @@ from pathlib import Path
 
 import pysubs2
 from babelfish import Language, LanguageReverseError
+from guessit import guessit
 from subliminal import (
     ProviderPool,
     compute_score,
@@ -61,7 +70,10 @@ from subliminal import (
     region,
     scan_video,
 )
+from subliminal.exceptions import GuessingError
 from subliminal.score import get_scores
+from subliminal.utils import sanitize
+from subliminal.video import Episode, Video
 
 DEFAULT_LANGUAGE = "pt-BR"
 # Providers that serve movies. Left out: the legacy XML-RPC OpenSubtitles API
@@ -80,6 +92,14 @@ FFMPEG_EXTS = {".mp4", ".m4v", ".mov"}  # subtitles go in as mov_text
 # get <movie>.<lang>.srt beside them, as when named directly.
 VIDEO_EXTS = MKV_EXTS | FFMPEG_EXTS | {".avi", ".wmv", ".mpg", ".mpeg", ".ts", ".m2ts",
                                        ".webm", ".flv", ".ogv"}
+# Folder names that say nothing about what is inside, left out of the search.
+GENERIC_FOLDER = re.compile(
+    r"(my )?(movies?|films?|filmes?|v[ií]deos?|(tv )?(shows?|series)|s[ée]ries?|tv|anime|media|"
+    r"downloads?|temp|tmp|complete|extras?|bdmv|stream|video_ts|"
+    r"(season|temporada|s|dis[ck]|disco|dvd|cd|bd|vol(ume)?)[ ._-]*\d+)", re.IGNORECASE)
+# File names a disc or a ripper gives, which do not name the movie.
+GENERIC_FILE = re.compile(r"movie|film|filme|video|main|feature|(title|vts)?[ ._-]*t?\d+([ ._-]\d+)*",
+                          re.IGNORECASE)
 # Room left over after writing a copy of the movie.
 SPACE_MARGIN = 512 * 1024 * 1024
 CACHE_FILE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "subliminal" / "cache.dbm"
@@ -163,20 +183,178 @@ def output_path(movie: Path, lang: Language) -> Path:
 
 # ------------------------------------------------------- 2. search and ranking
 
-def identify(movie: Path):
-    video = scan_video(str(movie))
+def names_series(guess) -> bool:
+    """True if an episode's file name starts with its series ("Dark 03"), not
+    with the number ("03 - Ghosts", where guessit takes "Ghosts" as the title)."""
+    title, episode = guess.matches.get("title"), guess.matches.get("episode")
+    return bool(title) and (not episode or title[0].start < episode[0].start)
+
+
+def path_titles(movie: Path, root: Path, is_episode: bool) -> list[str]:
+    """Titles to search made of the folder names from root down plus the file's.
+
+    The full path comes first, then without its outermost folder, and so on:
+    "Sci-Fi/Dune/Part Two.mkv" -> "Sci-Fi Dune Part Two", "Dune Part Two".
+    """
+    parts = []
+    for folder in reversed([root / p for p in movie.relative_to(root).parents]):
+        # The user's home or a drive's top folder names the person or the
+        # drive, not the movie.
+        if folder == Path.home() or folder.is_mount() or GENERIC_FOLDER.fullmatch(folder.name):
+            continue
+        guess = guessit(folder.name)
+        if "title" in guess or "season" not in guess:
+            parts.append(str(guess.get("title", folder.name)))
+
+    guess = guessit(movie.name)
+    if is_episode:
+        named = names_series(guess)
+    else:
+        # A bare number is a ripper's name, unless guessit takes it for a year.
+        named = "year" in guess or not GENERIC_FILE.fullmatch(movie.stem)
+    folders = len(parts)
+    if named:
+        parts.append(str(guess.get("title", movie.stem)))
+
+    # Skip a folder whose name is repeated further in ("Dark/Dark 03.mkv").
+    clean = [f" {sanitize(p)} " for p in parts]
+    kept = [i for i in range(len(parts)) if not any(clean[i] in later for later in clean[i + 1:])]
+    # The file name by itself is the normal search.
+    return [" ".join(parts[i] for i in kept[n:]) for n in range(len(kept)) if kept[n] < folders]
+
+
+def guess_from_folders(movie: Path) -> Video:
+    """An episode whose number guessit only finds in the file name alone, as in
+    "Show/Season 1/01 - Pilot.mkv"; the series and season come from the folders."""
+    full, name = guessit(str(movie)), guessit(movie.name)
+    guess = {**full, "type": "episode"}
+    guess.pop("episode_title", None)
+    for key in ("season", "episode"):
+        if key in name:
+            guess[key] = name[key]
+    if names_series(name):
+        guess["title"] = name["title"]
+    video = Video.fromguess(str(movie), guess)  # GuessingError if still incomplete
+    video.size = movie.stat().st_size
+    return video
+
+
+def identify(movie: Path, root: Path | None) -> tuple[Video, list[str]]:
+    """The video, and the titles its folders suggest (when found under root)."""
+    try:
+        video = scan_video(str(movie))
+    except GuessingError:
+        if root is None:
+            raise
+        video = guess_from_folders(movie)
+    if isinstance(video.year, list):
+        # "Show (2019-2024)": providers know a series by its first year. On a
+        # movie the range is the collection's, not the movie's.
+        video.year = min(video.year) if isinstance(video, Episode) else None
+    titles = path_titles(movie, root, isinstance(video, Episode)) if root else []
     refine(video, refiners=REFINERS)  # failures are just logged
     what = getattr(video, "title", None) or getattr(video, "series", None) or movie.stem
     year = getattr(video, "year", None)
     eprint(f"  identified as: {what}{f' ({year})' if year else ''}")
-    return video
+    known = sanitize(video.series if isinstance(video, Episode) else video.title)
+    return video, [t for t in titles if sanitize(t) != known]
 
 
-def ranked_candidates(pool: ProviderPool, video, lang: Language) -> list:
-    subs = pool.list_subtitles(video, {lang})
-    scored = [(compute_score(s, video, hearing_impaired=False), s) for s in subs]
-    scored.sort(key=lambda pair: pair[0], reverse=True)
-    return scored
+def retitled(video: Video, title: str) -> Video:
+    """A copy of video that providers search by this title only."""
+    other = copy.copy(video)
+    if isinstance(other, Episode):
+        other.series, other.alternative_series = title, []
+    else:
+        other.title, other.alternative_titles = title, []
+    other.hashes, other.external_ids = {}, {}
+    return other
+
+
+def ranked_candidates(pool: ProviderPool, video: Video, lang: Language,
+                      titles: list[str]) -> list:
+    subs = {(s.provider_name, s.id): s for s in pool.list_subtitles(video, {lang})}
+    by_path = []
+    wanted = "series" if isinstance(video, Episode) else "title"
+    for title in titles:
+        eprint(f"  searching by folder: {title}")
+        other = retitled(video, title)
+        by_path.append(other)
+        # bsplayer only searches by hash, so it has nothing to add here.
+        found = [s for name in pool.providers
+                 if name != "bsplayer" and name not in pool.discarded_providers
+                 for s in pool.list_subtitles_provider(name, other, {lang}).subtitles]
+        for s in found:
+            subs.setdefault((s.provider_name, s.id), s)
+        # Providers match loosely: results alone do not mean the title was right.
+        if any(wanted in s.get_matches(other) for s in found):
+            break
+
+    def rank(sub) -> tuple[int, int]:
+        score = compute_score(sub, video, hearing_impaired=False)
+        path_score = max((compute_score(sub, v, hearing_impaired=False) for v in by_path),
+                         default=0)
+        # On a tie the folder title, being more specific, decides.
+        return max(score, path_score), path_score
+
+    scored = sorted(((rank(s), s) for s in subs.values()), key=lambda pair: pair[0], reverse=True)
+    return [(score, sub) for (score, _), sub in scored]
+
+
+# How a subtitle's episode title compares with the video's.
+WRONG, DOUBTFUL, UNKNOWN, RIGHT = range(4)
+
+
+def words(text: str) -> str:
+    """Lower-case words with one space around each, to look for whole phrases."""
+    return " " + re.sub(r"[\W_]+", " ", re.sub(r"['’]", "", text.lower())).strip() + " "
+
+
+def episode_title(movie: Path) -> str | None:
+    """The episode's title in a file name, as words(): "S01E01 Cruelty.mkv"."""
+    guess = guessit(movie.name)
+    if "episode" not in guess:
+        return None
+    title = guess.get("episode_title") or (None if names_series(guess) else guess.get("title"))
+    if isinstance(title, list):
+        title = " ".join(map(str, title))
+    return words(str(title)) if title and re.search(r"[^\W\d_]", str(title)) else None
+
+
+def other_episodes(movie: Path, movies: list[Path]) -> set[str]:
+    """Titles of the same show's other episodes, among the videos of this run."""
+    def show(path: Path) -> Path:
+        season = GENERIC_FOLDER.fullmatch(path.parent.name)
+        return path.parent.parent if season else path.parent
+
+    titles = {episode_title(m) for m in movies if m != movie and show(m) == show(movie)}
+    return titles - {None, episode_title(movie)}
+
+
+def check_episode(sub, video: Video, own: str | None, others: set[str]) -> int:
+    """Whether a subtitle is for this episode, going by episode titles.
+
+    Season numbers cannot settle it: sites split some series into seasons
+    differently. The release name was given by who made the subtitle; the title
+    the site filed it under follows the site's numbering, so it only raises doubt.
+    """
+    if not isinstance(video, Episode) or own is None:
+        return UNKNOWN
+    if "hash" in sub.get_matches(video):
+        return RIGHT  # made for this very file
+    series = words(video.series)
+    # A title inside this episode's or the series' name would match by accident.
+    others = {t for t in others if t not in own and t not in series}
+    release = words(" ".join(str(getattr(sub, a, None) or "") for a in ("release", "file_name"))
+                    + " " + " ".join(getattr(sub, "releases", None) or []))
+    filed = words(str(getattr(sub, "movie_title", None) or ""))
+    if own in release and own not in series:
+        return RIGHT
+    if any(t in release for t in others):
+        return WRONG
+    if own in filed:
+        return RIGHT
+    return DOUBTFUL if any(t in filed for t in others) else UNKNOWN
 
 
 # ----------------------------------------------------------------- 3. syncing
@@ -269,8 +447,8 @@ def max_shift(srt: Path, offset: float, scale: float) -> float:
     return max(abs(t * scale + offset - t) for t in ends)
 
 
-def process(movie: Path, video, pool: ProviderPool, lang: Language, opts,
-            embedded: set[str], reference: Path | None) -> tuple[bool, Path | None]:
+def process(movie: Path, video, titles: list[str], pool: ProviderPool, lang: Language, opts,
+            embedded: set[str], reference: Path | None, others: set[str]) -> tuple[bool, Path | None]:
     """Find, download and sync one language.
 
     Returns (ok, path of a synced .srt ready to embed, or None).
@@ -286,19 +464,30 @@ def process(movie: Path, video, pool: ProviderPool, lang: Language, opts,
             return True, None
 
     eprint(f"\n> [{lang}] searching...")
-    candidates = ranked_candidates(pool, video, lang)
+    candidates = ranked_candidates(pool, video, lang, titles)
     if not candidates:
         eprint(f"  no {lang} subtitle found.")
         return False, None
 
+    own = episode_title(movie)
+    checked = [(check_episode(sub, video, own, others), score, sub) for score, sub in candidates]
+    candidates = [c for c in checked if c[0] != WRONG]
+    if len(candidates) < len(checked):
+        eprint(f"  {len(checked) - len(candidates)} candidate(s) left out: made for another episode")
+    if not candidates:
+        eprint(f"  no {lang} subtitle found for this episode.")
+        return False, None
+    # Stable: within each group the score order stays.
     max_score = get_scores(video)["hash"]
+    candidates.sort(key=lambda c: c[0], reverse=True)
+
     eprint(f"  {len(candidates)} candidate(s); trying up to {opts.tries}")
 
     best_unsynced: bytes | None = None
     with tempfile.TemporaryDirectory(prefix="fetch-subtitle-") as tmp:
         tmpdir = Path(tmp)
         tried = 0
-        for score, sub in candidates:
+        for episode, score, sub in candidates:
             if tried >= opts.tries:
                 break
             # The pool drops a provider after an error (bad login, quota...);
@@ -345,6 +534,12 @@ def process(movie: Path, video, pool: ProviderPool, lang: Language, opts,
                        f"(lines moved up to {shift:.2f}s)")
                 dest.write_bytes(fixed.read_bytes())
             eprint(f"  saved {dest}")
+            if episode == DOUBTFUL:
+                # Beside the movie, like an unsynced one: easy to check and delete.
+                eprint(f"  CHECK IT: the site files it under another episode, "
+                       f"\"{sub.movie_title}\"; not embedded.")
+                print(dest)
+                return False, None
             return True, dest
 
     if best_unsynced is not None and opts.keep_unsynced:
@@ -505,24 +700,30 @@ def parse_language(code: str) -> Language:
         raise argparse.ArgumentTypeError(f"unknown language code: {code!r} (use e.g. pt-BR, pt, en, es)")
 
 
-def expand_movies(paths: list[Path]) -> list[Path]:
+def expand_movies(paths: list[Path]) -> list[tuple[Path, Path | None]]:
     """Replaces each folder with the videos inside it, searched recursively.
+
+    Each video comes with the folder it was found under, None if named directly.
 
     Hidden files are skipped: they include the .<name>.embedding.<ext> copy an
     interrupted run may leave behind.
     """
-    movies: list[Path] = []
+    movies: list[tuple[Path, Path | None]] = []
     for path in paths:
-        path = path.expanduser()
+        # absolute(), not resolve(): a symlinked movie gets its subtitle next to
+        # the link the user passed, not next to the link target. normpath: "."
+        # and ".." have no name to search by.
+        path = path.expanduser().absolute()
         if not path.is_dir():
-            movies.append(path)
+            movies.append((path, None))
             continue
+        path = Path(os.path.normpath(path))
         found = sorted(p for p in path.rglob("*")
                        if p.suffix.lower() in VIDEO_EXTS and not p.name.startswith(".")
                        and p.is_file())
         if not found:
             eprint(f"no video files in {path}")
-        movies.extend(found)
+        movies.extend((p, path) for p in found)
     return movies
 
 
@@ -537,7 +738,8 @@ def main() -> int:
                f"(chmod 600).",
     )
     ap.add_argument("movie", type=Path, nargs="+",
-                    help="movie file(s) or folder(s); a folder is searched recursively for videos")
+                    help="movie file(s) or folder(s); a folder is searched recursively for videos, "
+                         "and its name and its subfolders' names help the search")
     ap.add_argument("-l", "--language", type=parse_language, action="append", dest="languages",
                     help=f"subtitle language as an IETF code (pt-BR, pt, en, es...). "
                          f"Repeat for several. Default: {DEFAULT_LANGUAGE}")
@@ -587,22 +789,20 @@ def main() -> int:
     ok = True
     with ProviderPool(providers=providers,
                       provider_configs=provider_configs) as pool:
-        for movie in movies:
-            # absolute(), not resolve(): a symlinked movie gets its subtitle next to
-            # the link the user passed, not next to the link target.
-            movie = movie.expanduser().absolute()
+        for movie, root in movies:
             eprint(f"\n== {movie.name}")
             try:
                 if not movie.is_file():
                     raise Fail(f"not a file: {movie}")
                 embedded = check_movie(movie, languages)
-                video = identify(movie)
+                video, titles = identify(movie, root)
+                others = other_episodes(movie, [m for m, r in movies if r == root]) if root else set()
                 ready: list[tuple[Language, Path]] = []
                 with tempfile.TemporaryDirectory(prefix="fetch-subtitle-ref-") as refdir:
                     reference = disc_reference(movie, Path(refdir))
                     for lang in languages:
-                        lang_ok, srt = process(movie, video, pool, lang, opts, embedded,
-                                               reference)
+                        lang_ok, srt = process(movie, video, titles, pool, lang, opts,
+                                               embedded, reference, others)
                         ok &= lang_ok
                         if srt:
                             ready.append((lang, srt))

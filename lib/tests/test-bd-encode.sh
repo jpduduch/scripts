@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
-# test-bd-encode.sh - bd-encode.sh --night and the encoder question, on a
-# synthetic video. Linux with a power profile service only.
+# test-bd-encode.sh - bd-encode.sh on a synthetic video: the encoder question,
+# --night, and blocks on an MP4. Linux with an NVIDIA GPU (NVENC) and a power
+# profile service only.
 #
 # Usage: bash lib/tests/test-bd-encode.sh
 
@@ -50,5 +51,14 @@ assert_eq 0 "$?" "night: exit 0"
 assert_eq "$W/Videos/temp/film.bd.mkv" "$(cat "$W/out")" "night: only the encode's path on stdout"
 assert_ok "night: the encode is there" test -s "$W/Videos/temp/film.bd.mkv"
 assert_eq "$before" "$(wait_holds "$before")" "night: profile given back at the end"
+
+# An MP4 by blocks: its clock is not the encode's (Matroska), and the frames
+# must pair up all the same.
+rm -f -- "$W/Videos/temp/film.bd.mkv"
+ask --preset blocks >"$W/out" 2>"$W/log"
+assert_eq 0 "$?" "blocks, MP4: exit 0"
+assert_ok "blocks, MP4: the encode is there" test -s "$W/Videos/temp/film.bd.mkv"
+loss=$(sed -n 's/.*CQ 15: loss *\([0-9.-]*\),.*/\1/p' "$W/log")
+assert_near 0 "$loss" 2 "blocks, MP4: hardly any loss at CQ 15"
 [ "$T_FAIL" -eq 0 ] || tail -n 15 "$W/log"
 t_done

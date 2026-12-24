@@ -42,6 +42,7 @@ PRESET=""
 DISCS=""
 SPEED=""
 SHUTDOWN=yes
+NIGHT=no
 ALREADY_FITS=3
 
 log() { printf '[bd-overnight %s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
@@ -75,6 +76,8 @@ Options:
   --discs N      fill N discs (default: one fewer than VIDEO takes as it is)
   --preset NAME  skip the encoder question: an x265 preset, blocks or nvenc
   --speed N      burn at most at Nx (e.g. 4); default: the drive's maximum
+  --night        quiet: encode on the system's power-saver profile, ~3x slower
+                 on the CPU (the times shown count it); the burn runs as usual
   --no-shutdown  leave the computer on afterwards
   -h, --help     this text
 
@@ -182,6 +185,7 @@ parse_args() {
                 esac
                 shift 2 ;;
             --no-shutdown) SHUTDOWN=no; shift ;;
+            --night) NIGHT=yes; shift ;;
             -*) die "Unknown option: $1 (see --help)." ;;
             *) [[ -z $SOURCE ]] || die "Give one video only."; SOURCE=$1; shift ;;
         esac
@@ -259,6 +263,7 @@ main() {
 
     local -a encode_args=(--disc drive "${dev[@]}")
     [[ -z $DISCS ]] || encode_args+=(--discs "$DISCS")
+    [[ $NIGHT == no ]] || encode_args+=(--night)
     local encoded rc=0 discs
     # Asked now, before the move, while someone is at the keyboard. Nothing is
     # asked for a video that already fits or an encode left to reuse.

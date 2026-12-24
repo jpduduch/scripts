@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 #
 # bd-encode.sh - shrinks a video just enough to fill a Blu-ray disc, as 10-bit
-# HEVC, choosing the least destructive encoder that finishes within a time
-# window. The encode is written to the hard drive; nothing is burned and no
+# HEVC, with the encoder the user picks from how long each would take. The
+# encode is written to the hard drive; nothing is burned and no
 # disc is needed. Linux (Fedora/GNOME) only.
 #
 #   1. Asks the disc size: 25, 50 or 100 GB (or --disc). With --disc drive the
 #      free space of the disc in the optical drive is read instead (via
-#      bd-burn.sh), and the time window also covers burning and verifying it:
+#      bd-burn.sh), and the times shown also cover burning and verifying it:
 #      that is how bd-overnight.sh, which burns right after, runs this.
 #   2. The number of discs is chosen: one fewer than the video takes as it is
 #      (so a 2-disc video goes onto 1, a 4-disc one onto 3), or --discs. More
@@ -19,10 +19,9 @@
 #   3. The HEVC bitrate that fills those discs is worked out from the duration
 #      and the size of the audio/subtitles, which are copied as they are. How
 #      much fits, zip headers included, is bd-split.sh's answer (--payload).
-#   4. Each encoder is timed on a short clip of the film. Least destructive
-#      first: x265 slow, then NVENC by blocks, then plain NVENC (the GPU); the
-#      first one projected to finish within the window is used. If none does,
-#      plain NVENC is used anyway; without a working NVENC, x265 medium.
+#   4. Each encoder is timed on a short clip of the film and the user picks one
+#      (or --preset), least destructive first: x265 slow, NVENC by blocks,
+#      plain NVENC (the GPU); without a working NVENC, x265 slow or medium.
 #      NVENC by blocks cuts the film at shot changes into ~1-minute blocks,
 #      measures each one (VMAF against the original) at a few quality levels,
 #      and gives each block the level that brings its worst 2-second stretch to
@@ -53,11 +52,11 @@ source "$SCRIPT_DIR/lib/night.sh"
 
 DISC=""                # 25 | 50 | 100 | drive, empty: ask
 DEVICE=""
-HOURS=8
 DISCS=""
 FORCE_PRESET=""
 OUTPUT=""
 ESTIMATE_ONLY=no
+CHOOSE_ONLY=no         # --choose: bd-overnight.sh asks before it moves anything
 NIGHT=no               # --night: the machine's power-saver profile while it runs
 
 # Least destructive first. x265 beyond slow takes days on a 4K film for no
@@ -107,10 +106,10 @@ Usage: ${0##*/} [options] VIDEO
 Shrinks VIDEO just enough to fill a Blu-ray disc, as 10-bit HEVC, writes it to
 the hard drive and prints its path. Asks the disc size (25, 50 or 100 GB); no
 disc is needed and nothing is burned. Audio and subtitles are copied as they
-are. The encoder is the least destructive one that lets the encode finish
-within --hours, each timed on a short clip first: x265 slow, else NVENC
-by blocks (each ~1-minute block measured against the original, so the hardest
-scenes keep the bits they need), else plain NVENC.
+are. Each encoder is timed on a short clip, and you pick one from how long it
+would take, from the best picture to the fastest: x265 slow, NVENC by blocks
+(each ~1-minute block measured against the original, so the hardest scenes
+keep the bits they need), plain NVENC.
 
 NVENC by blocks keeps its work in ~/Videos/temp/.NAME.chunks/, so an
 interrupted run picks up at the block it was on.
@@ -125,21 +124,21 @@ and measures SDR only.
 Options:
   --disc SIZE    the disc to fill: 25, 50 or 100 (GB); skips the question.
                  "drive" reads the free space of the disc in the drive
-                 instead, and --hours then covers burning it too
+                 instead, and the times shown then cover burning it too
   --device DEV   the drive to read, implies --disc drive (default: /dev/sr0,
                  else the first /dev/sr*); stdio:/path/file.iso uses an image
                  file instead (testing)
   --discs N      fill N discs (default: one fewer than VIDEO takes as it is)
-  --hours H      time window for the encode, from now (default $HOURS)
-  --preset NAME  skip the choice: an x265 preset (slow, medium, ...), blocks
+  --preset NAME  skip the timing and the question: an x265 preset (slow, medium, ...), blocks
                  (NVENC by blocks) or nvenc (plain NVENC)
   --output FILE  where the encode goes (default ~/Videos/temp/NAME.bd.mkv)
   --night        quiet: hold the system's power-saver profile (no turbo, low
                  clock) while this runs; the previous one comes back at the
-                 end. CPU work takes ~3x longer, and the encoders are timed at
-                 that speed, so x265 slow may no longer fit in --hours and the
-                 GPU be chosen instead: raise --hours to keep it
-  --estimate     time the encoders and show the choice, then stop
+                 end. CPU work takes ~3x longer; the times shown count it
+  --estimate     show how long each encoder would take, then stop
+  --choose       ask which encoder, print its --preset name on stdout, then
+                 stop (nothing is printed when an earlier encode would be
+                 reused)
   -h, --help     this text
 
 Exit status: 0 encoded (path on stdout); 3 VIDEO already fits on the discs as
@@ -543,48 +542,61 @@ projected_seconds() {
         'BEGIN { printf "%d", f * r / s * p }'
 }
 
-# Sets PRESET: the first of the options, least destructive first, whose encode
-# (plus burn, with --disc drive) ends within the window; else the last one, late.
-choose_preset() {
-    local option secs done_at
-    local -a options=("${AUTO_OPTIONS[@]}")
+# Times every option and shows how long each would take, least destructive
+# first. Sets OPTIONS to those that work.
+show_options() {
+    local option secs i t0 when title burn_note=''
+    local -a times=() offered=()
+    OPTIONS=("${AUTO_OPTIONS[@]}")
     if ! nvenc_works; then
         log "No working NVENC here; x265 $NO_NVENC_FALLBACK takes its place."
-        options=(slow "$NO_NVENC_FALLBACK")
+        OPTIONS=(slow "$NO_NVENC_FALLBACK")
     elif ! has_vmaf; then
         log "NVENC by blocks needs libvmaf in ffmpeg; it is left out."
-        options=(slow nvenc)
+        OPTIONS=(slow nvenc)
     fi
-    local burn_note=''
-    (( BURN_SECONDS == 0 )) || burn_note=" (burn and verify ~$(hms "$BURN_SECONDS"))"
-    log "Window: everything done by $(date -d "@$WINDOW_END" '+%a %d/%m %H:%M')$burn_note."
-    log "Timing each option on a ${PROBE_CLIP_SECONDS}s clip (up to ${PROBE_MAX_SECONDS}s each)..."
-    local chosen='' last=''
-    for option in "${options[@]}"; do
+    log "Timing ${#OPTIONS[@]} encoders on a ${PROBE_CLIP_SECONDS}s clip; this can take a few minutes..."
+    for option in "${OPTIONS[@]}"; do
+        t0=$(now)
         if ! secs=$(projected_seconds "$option"); then
-            log "  $(option_title "$option"): nothing out within ${PROBE_MAX_SECONDS}s; too slow."
-            continue
+            # Failing early is an error; running out of time is only slowness,
+            # and the user may still want it.
+            if (( $(now) - t0 < PROBE_MAX_SECONDS - 1 )); then
+                log "  $(option_title "$option"): does not work on this video; left out."
+                continue
+            fi
+            secs=''
         fi
-        done_at=$(( $(now) + secs + BURN_SECONDS ))
-        local verdict="fits"
-        (( done_at <= WINDOW_END )) || verdict="past the window"
-        log "  -> encode ~$(hms "$secs"), all done ~$(date -d "@$done_at" '+%a %d/%m %H:%M') ($verdict)"
-        last=$option
-        if [[ -z $chosen && $verdict == fits ]]; then
-            chosen=$option
-            # --estimate times every option; a real run stops at the first fit.
-            [[ $ESTIMATE_ONLY == yes ]] || break
+        offered+=("$option") times+=("$secs")
+    done
+    (( ${#offered[@]} > 0 )) || die "No encoder works on this video."
+    OPTIONS=("${offered[@]}")
+    (( BURN_SECONDS == 0 )) || burn_note=", burned and verified (~$(hms "$BURN_SECONDS"))"
+    echo "Encoders, from the best picture to the fastest:" >&2
+    for i in "${!OPTIONS[@]}"; do
+        title=$(option_title "${OPTIONS[i]}")
+        if [[ -n ${times[i]} ]]; then
+            when=$(date -d "@$(( $(now) + times[i] + BURN_SECONDS ))" '+%a %d/%m %H:%M')
+            echo "  $((i + 1))) $title: ~$(hms "${times[i]}"), done$burn_note ~$when" >&2
+        else
+            echo "  $((i + 1))) $title: too slow to time (over ${PROBE_MAX_SECONDS}s for a ${PROBE_CLIP_SECONDS}s clip)" >&2
         fi
     done
-    [[ -n $last ]] || die "No encoder could be timed."
-    if [[ -n $chosen ]]; then
-        PRESET=$chosen
-        log "Chosen: $(option_title "$PRESET"), the least destructive option that fits."
-    else
-        # The options run slowest first, so the last one timed is the fastest.
-        PRESET=$last
-        log "WARNING: nothing fits the window; $(option_title "$PRESET") is the fastest, and finishes late."
-    fi
+}
+
+# Asks which of OPTIONS to use, on stderr, and sets PRESET.
+choose_preset() {
+    local reply
+    while :; do
+        read -r -p "Choice [1-${#OPTIONS[@]}]: " reply ||
+            die "No encoder was chosen; --preset picks one without asking."
+        if [[ $reply =~ ^[1-9]$ ]] && (( reply <= ${#OPTIONS[@]} )); then
+            PRESET=${OPTIONS[reply - 1]}
+            log "Chosen: $(option_title "$PRESET")."
+            return
+        fi
+        echo "Please type a number from 1 to ${#OPTIONS[@]}." >&2
+    done
 }
 
 # -------------------------------------------------------------------- plan
@@ -652,14 +664,15 @@ parse_args() {
     while [[ $# -gt 0 ]]; do
         case $1 in
             -h|--help) usage; exit 0 ;;
-            --disc|--device|--discs|--hours|--preset|--output)
+            --disc|--device|--discs|--preset|--output)
                 [[ $# -ge 2 && -n $2 ]] || die "Missing value for $1."
                 case $1 in
-                    --disc) DISC=$2 ;; --device) DEVICE=$2 ;; --discs) DISCS=$2 ;; --hours) HOURS=$2 ;;
+                    --disc) DISC=$2 ;; --device) DEVICE=$2 ;; --discs) DISCS=$2 ;;
                     --preset) FORCE_PRESET=$2 ;; --output) OUTPUT=$2 ;;
                 esac
                 shift 2 ;;
             --estimate) ESTIMATE_ONLY=yes; shift ;;
+            --choose) CHOOSE_ONLY=yes; shift ;;
             --night) NIGHT=yes; shift ;;
             -*) die "Unknown option: $1 (see --help)." ;;
             *) [[ -z $VIDEO ]] || die "Give one video only."; VIDEO=$1; shift ;;
@@ -674,7 +687,6 @@ parse_args() {
         *) die "--disc wants 25, 50, 100 or drive." ;;
     esac
     [[ -z $DEVICE || $DISC == drive ]] || die "--device goes with --disc drive, not --disc $DISC."
-    [[ $HOURS =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--hours wants a number, e.g. 8 or 6.5"
     [[ -z $DISCS || $DISCS =~ ^[1-9][0-9]*$ ]] || die "--discs wants a number of discs, e.g. 3"
     if [[ -n $FORCE_PRESET && $FORCE_PRESET != nvenc && $FORCE_PRESET != blocks &&
         " ${X265_PRESETS[*]} " != *" $FORCE_PRESET "* ]]; then
@@ -711,8 +723,6 @@ main() {
     fi
     preflight
     choose_disc
-    # Counted from the answer, not from when the question came up.
-    WINDOW_END=$(awk -v s="$(now)" -v h="$HOURS" 'BEGIN { printf "%d", s + h * 3600 }')
 
     [[ $(probe -select_streams V:0 -show_entries stream=codec_type) == video ]] ||
         die "No video stream in $VIDEO."
@@ -744,6 +754,7 @@ main() {
     mkdir -p -- "$temp_dir" "$(dirname -- "$OUTPUT")"
 
     if [[ -e $OUTPUT ]]; then
+        [[ $CHOOSE_ONLY == no ]] || exit 0
         # Left by an earlier run whose burn failed. encode() names it only
         # once ffmpeg has succeeded; it is read through again anyway.
         log "Found an encode from an earlier run; checking it reads through to the end..."
@@ -770,8 +781,8 @@ main() {
     (( VIDEO_KBPS >= MIN_VIDEO_KBPS )) ||
         die "That leaves only ${VIDEO_KBPS} kb/s for the picture; too little to be worth it."
     # A burn follows only when the disc is in the drive. Only the first disc
-    # burns unattended; the rest wait for someone to swap discs, so the window
-    # counts the split and that one disc.
+    # burns unattended; the rest wait for someone to swap discs, so the times
+    # count the split and that one disc.
     if [[ $DISC != drive ]]; then
         BURN_SECONDS=0
     elif (( DISCS == 1 )); then
@@ -788,14 +799,19 @@ main() {
     # Before the encoders are timed: they must be timed at the speed they get.
     [[ $NIGHT == no ]] || night_hold bd-encode || exit 1
 
-    if [[ -n $FORCE_PRESET ]]; then
+    if [[ -n $FORCE_PRESET && $ESTIMATE_ONLY == no ]]; then
         PRESET=$FORCE_PRESET
         log "Using $(option_title "$PRESET") as asked."
     else
+        show_options
+        if [[ $ESTIMATE_ONLY == yes ]]; then
+            log "Estimate only; nothing was encoded."
+            exit 0
+        fi
         choose_preset
     fi
-    if [[ $ESTIMATE_ONLY == yes ]]; then
-        log "Estimate only; nothing was encoded."
+    if [[ $CHOOSE_ONLY == yes ]]; then
+        printf '%s\n' "$PRESET"
         exit 0
     fi
     if [[ $PRESET == blocks ]]; then

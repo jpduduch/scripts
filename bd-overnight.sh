@@ -5,21 +5,21 @@
 # the computer off. A thin wrapper around bd-encode.sh, bd-split.sh and
 # bd-burn.sh, which also work on their own. Linux (Fedora/GNOME) only.
 #
-#   1. Asks for the disc label up front, so nothing is left to ask later.
-#   2. Checks there is a writable disc, before anything is moved.
-#   3. A source on an external drive is moved into ~/Videos/temp with rsync
+#   1. Asks for the disc label, checks there is a writable disc, and asks which
+#      encoder to use, showing how long each would take (burn included), all
+#      before anything is moved: nothing is left to ask later.
+#   2. A source on an external drive is moved into ~/Videos/temp with rsync
 #      (the source file is removed), then that drive is unmounted and powered
 #      down. A source on an internal disk is used where it is.
-#   4. bd-encode.sh shrinks it to fill the disc, choosing the least destructive
-#      encoder that lets encode + burn finish within the window (default 8 h).
+#   3. bd-encode.sh shrinks it to fill the disc with that encoder.
 #      A video that takes several discs is shrunk onto one fewer (or --discs).
 #      A video that already fits on one disc is left alone: nothing is burned,
 #      and the computer stays on.
-#   5. One disc: bd-burn.sh burns the encode under the label and reads it back
+#   4. One disc: bd-burn.sh burns the encode under the label and reads it back
 #      against its MD5. Only then is the encode deleted and the computer
 #      powered off. After a failed burn the encode is kept, and the next run
 #      burns it as it is, without encoding again.
-#   6. Several discs: bd-split.sh splits the encode into zip volumes in
+#   5. Several discs: bd-split.sh splits the encode into zip volumes in
 #      ~/Videos/temp/NAME.discs, and the encode is deleted. bd-burn.sh --each
 #      burns the first disc, then waits, watching the drive, for each next
 #      blank disc (a notification asks for it). Each volume is deleted once its
@@ -37,7 +37,6 @@ BD_BURN="$SCRIPT_DIR/bd-burn.sh"
 BD_SPLIT="$SCRIPT_DIR/bd-split.sh"
 
 DEVICE=""
-HOURS=8
 LABEL=""
 PRESET=""
 DISCS=""
@@ -57,10 +56,11 @@ usage() {
     cat <<HELP
 Usage: ${0##*/} [options] VIDEO
 
-The overnight job: asks for the disc label, moves VIDEO off an external drive
-into ~/Videos/temp, shrinks it to fill the disc in the drive (bd-encode.sh),
-burns and verifies it (bd-burn.sh), deletes the encode and powers off. A VIDEO
-that already fits on the disc is left alone, and the computer stays on.
+The overnight job: asks for the disc label and the encoder (showing how long
+each would take), moves VIDEO off an external drive into ~/Videos/temp, shrinks
+it to fill the disc in the drive (bd-encode.sh), burns and verifies it
+(bd-burn.sh), deletes the encode and powers off. A VIDEO that already fits on
+the disc is left alone, and the computer stays on.
 
 A VIDEO that takes several discs is shrunk onto one disc fewer, split into zip
 volumes (bd-split.sh) and burned one per disc: the first right away, each next
@@ -73,9 +73,7 @@ Options:
                  stdio:/path/file.iso writes an image file instead (testing)
   --label TEXT   disc label, up to 32 characters (default: asked first)
   --discs N      fill N discs (default: one fewer than VIDEO takes as it is)
-  --hours H      encode + burn must fit in this many hours (default $HOURS);
-                 with several discs, only the first one's burn is counted
-  --preset NAME  skip the encoder choice: an x265 preset, or nvenc
+  --preset NAME  skip the encoder question: an x265 preset, blocks or nvenc
   --speed N      burn at most at Nx (e.g. 4); default: the drive's maximum
   --no-shutdown  leave the computer on afterwards
   -h, --help     this text
@@ -176,10 +174,10 @@ parse_args() {
     while [[ $# -gt 0 ]]; do
         case $1 in
             -h|--help) usage; exit 0 ;;
-            --device|--label|--discs|--hours|--preset|--speed)
+            --device|--label|--discs|--preset|--speed)
                 [[ $# -ge 2 && -n $2 ]] || die "Missing value for $1."
                 case $1 in
-                    --device) DEVICE=$2 ;; --label) LABEL=$2 ;; --hours) HOURS=$2 ;;
+                    --device) DEVICE=$2 ;; --label) LABEL=$2 ;;
                     --preset) PRESET=$2 ;; --speed) SPEED=$2 ;; --discs) DISCS=$2 ;;
                 esac
                 shift 2 ;;
@@ -191,7 +189,6 @@ parse_args() {
     [[ -n $SOURCE ]] || { usage >&2; exit 1; }
     [[ -f $SOURCE ]] || die "Not a file: $SOURCE"
     SOURCE=$(realpath -- "$SOURCE")
-    [[ $HOURS =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--hours wants a number, e.g. 8 or 6.5"
     [[ -z $DISCS || $DISCS =~ ^[1-9][0-9]*$ ]] || die "--discs wants a number of discs, e.g. 3"
 }
 
@@ -215,19 +212,16 @@ ask_label() {
 }
 
 main() {
-    local start
-    start=$(now)
     parse_args "$@"
     # Asked before anything else, so the rest can run unattended.
     ask_label
     # GNOME suspends an idle machine after a while; hold that off all night.
     # The label goes along, so it is not asked again.
     if [[ -z ${BD_INHIBITED:-} ]] && command -v systemd-inhibit >/dev/null; then
-        BD_INHIBITED=1 BD_OVERNIGHT_START=$start exec systemd-inhibit --what=sleep:idle \
+        BD_INHIBITED=1 exec systemd-inhibit --what=sleep:idle \
             --who=bd-overnight --why="Encoding and burning a disc" \
             bash "${BASH_SOURCE[0]}" "$@" --label "$LABEL"
     fi
-    start=${BD_OVERNIGHT_START:-$start}
     local log_dir="${XDG_STATE_HOME:-$HOME/.local/state}/bd-overnight"
     mkdir -p -- "$log_dir"
     LOG_FILE="$log_dir/$(date +%F_%H%M%S).log"
@@ -263,16 +257,19 @@ main() {
         return 0
     fi
 
-    grab_source "$SOURCE"
-
-    # What is left of the window once the label and the move have taken theirs.
-    local hours_left
-    hours_left=$(awk -v s="$start" -v h="$HOURS" -v n="$(now)" \
-        'BEGIN { l = (s + h * 3600 - n) / 3600; printf "%.3f", (l > 0 ? l : 0) }')
-    local -a encode_args=(--disc drive "${dev[@]}" --hours "$hours_left")
-    [[ -z $PRESET ]] || encode_args+=(--preset "$PRESET")
+    local -a encode_args=(--disc drive "${dev[@]}")
     [[ -z $DISCS ]] || encode_args+=(--discs "$DISCS")
     local encoded rc=0 discs
+    # Asked now, before the move, while someone is at the keyboard. Nothing is
+    # asked for a video that already fits or an encode left to reuse.
+    if [[ -z $PRESET ]]; then
+        PRESET=$("$BD_ENCODE" "${encode_args[@]}" --choose "$SOURCE") || rc=$?
+        (( rc == 0 || rc == ALREADY_FITS )) || die "No encoder was chosen; nothing was moved."
+        rc=0
+    fi
+    [[ -z $PRESET ]] || encode_args+=(--preset "$PRESET")
+
+    grab_source "$SOURCE"
     encoded=$("$BD_ENCODE" "${encode_args[@]}" "$VIDEO") || rc=$?
     if (( rc == ALREADY_FITS )); then
         discs=$("$BD_SPLIT" "${dev[@]}" --discs-needed "$VIDEO") ||

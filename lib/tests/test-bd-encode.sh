@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# test-bd-encode.sh - bd-encode.sh --night on a synthetic video. Linux with a
-# power profile service only.
+# test-bd-encode.sh - bd-encode.sh --night and the encoder question, on a
+# synthetic video. Linux with a power profile service only.
 #
 # Usage: bash lib/tests/test-bd-encode.sh
 
@@ -21,7 +21,20 @@ src=$(fx_sdr "${XDG_CACHE_HOME:-$HOME/.cache}/mkv-shrink-tests") || exit 2
 ffmpeg -nostdin -v error -i "$src" -c copy -movflags +faststart "$W/film.mp4" || exit 2
 truncate -s 30G "$W/film.mp4"
 # ~/Videos/temp goes in the test's folder.
-run() { HOME=$W XDG_CONFIG_HOME=$W bash "$ENCODE" --disc 25 --discs 1 --preset ultrafast "$@" "$W/film.mp4"; }
+ask() { HOME=$W XDG_CONFIG_HOME=$W bash "$ENCODE" --disc 25 --discs 1 "$@" "$W/film.mp4"; }
+run() { ask --preset ultrafast "$@"; }
+
+printf 'x\n9\n1\n' | ask --choose >"$W/out" 2>"$W/log"
+assert_eq 0 "$?" "choose: exit 0"
+assert_eq slow "$(cat "$W/out")" "choose: only the encoder's name on stdout"
+assert_contains "$(cat "$W/log")" "1) x265 slow: ~0h" "choose: each encoder with its time"
+assert_eq 2 "$(grep -c 'Please type a number' "$W/log")" "choose: asks again after a wrong answer"
+ask >"$W/out" 2>"$W/log" </dev/null
+assert_eq 1 "$?" "no answer: stops"
+assert_contains "$(cat "$W/log")" "--preset picks one" "no answer: says how to skip the question"
+ask --estimate >"$W/out" 2>"$W/log" </dev/null
+assert_eq 0 "$?" "estimate: shows the times without asking"
+assert_ok "estimate: nothing encoded" test ! -e "$W/Videos/temp/film.bd.mkv"
 
 before=$(holds)
 DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent run --night >"$W/out" 2>"$W/log"

@@ -1297,49 +1297,101 @@ def expand_movies(paths: list[Path]) -> list[tuple[Path, Path | None]]:
     return movies
 
 
-def main() -> int:
+def argument_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="fetch-subtitle.sh",
-        description="Download a subtitle for a movie, sync it to the movie's audio "
-                    "and embed it in the file as a selectable track.",
-        epilog=f"OpenSubtitles.com needs a free account to download. Set "
-               f"OPENSUBTITLES_USERNAME and OPENSUBTITLES_PASSWORD, or write "
-               f"'username = ...' and 'password = ...' lines to {CREDENTIALS_FILE} "
-               f"(chmod 600).",
+        usage="%(prog)s [options] MOVIE_OR_FOLDER...",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        add_help=False,
+        description=f"""\
+Finds a subtitle for a movie or episode online, corrects its timing to match
+the video, and puts it inside the video file as a track you can select.
+
+With no options, for each video it:
+  1. skips it if it already has a subtitle in the language ({DEFAULT_LANGUAGE} unless
+     you choose another; any Portuguese track inside the video counts);
+  2. searches online and downloads the best match;
+  3. fixes the timing, or tries the next match if it cannot;
+  4. adds the subtitle to the video file, without re-encoding.
+MKV, MP4, M4V and MOV files can hold the subtitle. For other formats it is
+saved beside the video, as <movie>.<lang>.srt.""",
+        epilog=f"""\
+Examples:
+  Brazilian Portuguese subtitle for one movie:
+    fetch-subtitle.sh Dune.mkv
+  English and Brazilian Portuguese, for every video in a folder:
+    fetch-subtitle.sh -l en -l pt-BR ~/Videos/Dark
+  Do not change the video, only save the .srt beside it:
+    fetch-subtitle.sh --no-embed Dune.mkv
+  Use the files in the "Subs" folder that came with the video first:
+    fetch-subtitle.sh -s Subs ~/Videos/Dark
+  Wrong subtitles for a series? Choose the doubtful ones yourself:
+    fetch-subtitle.sh -m 0 ~/Videos/Dark
+
+OpenSubtitles.com account:
+  The biggest source, skipped unless you have a (free) account there. Put it in
+  {CREDENTIALS_FILE} (chmod 600):
+    username = me
+    password = secret
+  or set OPENSUBTITLES_USERNAME and OPENSUBTITLES_PASSWORD.""",
     )
-    ap.add_argument("movie", type=Path, nargs="+",
-                    help="movie file(s) or folder(s); a folder is searched recursively for videos, "
-                         "and its name and its subfolders' names help the search")
-    ap.add_argument("-l", "--language", type=parse_language, action="append", dest="languages",
-                    help=f"subtitle language as an IETF code (pt-BR, pt, en, es...). "
-                         f"Repeat for several. Default: {DEFAULT_LANGUAGE}")
-    ap.add_argument("-f", "--force", action="store_true",
-                    help="fetch even if the movie already has a subtitle in that language "
-                         "(embedded or <movie>.<lang>.srt)")
-    ap.add_argument("--no-embed", dest="embed", action="store_false",
-                    help="leave the movie untouched; only save <movie>.<lang>.srt beside it")
-    ap.add_argument("-n", "--tries", type=int, default=3,
-                    help="how many candidates to try before giving up (default: 3)")
-    ap.add_argument("-t", "--tolerance", type=float, default=TOLERANCE,
-                    help=f"largest shift, in seconds, still considered in sync "
-                         f"(default: {TOLERANCE})")
-    ap.add_argument("-s", "--subs-folder", metavar="NAME",
-                    help="name of a folder with subtitle files (such as Subs), beside the video or "
-                         "in a folder above it: its subtitles are used first, and only a language "
-                         "missing there is searched online. Without this option no such folder is "
-                         "looked at")
-    ap.add_argument("-m", "--partial-match", type=parse_partial_match, metavar="N",
-                    help=f"ask about doubtful subtitles: those whose title matches the video's by "
-                         f"less than N (0.1 to 1; 0 = the default, {DEFAULT_PARTIAL_MATCH}) or that "
-                         f"are filed under another episode. The other videos are done first, then "
-                         f"the candidates are listed to choose from. Without this option nothing "
-                         f"is asked")
-    ap.add_argument("--keep-unsynced", action="store_true",
-                    help="if no candidate can be synced, save the best one anyway")
-    ap.add_argument("-p", "--provider", action="append", dest="providers",
-                    help=f"subtitle provider to use; repeat for several "
-                         f"(default: {', '.join(DEFAULT_PROVIDERS)})")
-    ap.add_argument("-v", "--verbose", action="store_true", help="show library logs")
+    ap.add_argument("movie", type=Path, nargs="+", metavar="MOVIE_OR_FOLDER",
+                    help="one or more videos or folders. A folder is searched for videos, "
+                         "subfolders too, and the folder names help identify them")
+
+    what = ap.add_argument_group("What to fetch")
+    what.add_argument("-l", "--language", type=parse_language, action="append", dest="languages",
+                      metavar="CODE",
+                      help=f"subtitle language: pt-BR, pt, en, es... Repeat it for several; "
+                           f"the first is the one shown by default (default: {DEFAULT_LANGUAGE})")
+    what.add_argument("-f", "--force", action="store_true",
+                      help="fetch even if there is already a subtitle in that language. One inside "
+                           "the video is kept and the new one added; a <movie>.<lang>.srt beside "
+                           "it is replaced")
+
+    where = ap.add_argument_group("Where to look")
+    where.add_argument("-s", "--subs-folder", metavar="NAME",
+                       help="first use subtitle files you already have, in a folder with this name "
+                            "(such as Subs) beside the video or above it. Only languages missing "
+                            "there are searched online")
+    where.add_argument("-p", "--provider", action="append", dest="providers", metavar="SITE",
+                       help=f"search only this site. Repeat it for several "
+                            f"(default: {', '.join(DEFAULT_PROVIDERS)})")
+
+    choosing = ap.add_argument_group("Choosing the subtitle")
+    choosing.add_argument("-m", "--partial-match", type=parse_partial_match, metavar="N",
+                          help=f"ask you when a subtitle may be for something else: its title is "
+                               f"less similar to the video's than N, or the site lists it under "
+                               f"another episode. N goes from 0.1 (rarely ask) to 1 (ask unless "
+                               f"identical); 0 means the usual {DEFAULT_PARTIAL_MATCH}. The "
+                               f"questions come at the end, with previews. Without -m it never asks")
+    choosing.add_argument("-n", "--tries", type=int, default=3, metavar="COUNT",
+                          help="how many subtitles to download and try per language before giving "
+                               "up (default: %(default)s)")
+
+    timing = ap.add_argument_group("Timing")
+    timing.add_argument("-t", "--tolerance", type=float, default=TOLERANCE, metavar="SECONDS",
+                        help="leave the timing as it is when it is off by less than this; "
+                             "otherwise correct it (default: %(default)s)")
+    timing.add_argument("--keep-unsynced", action="store_true",
+                        help="if the timing of none can be corrected, save the best match anyway, "
+                             "beside the video. Normally nothing is saved")
+
+    output = ap.add_argument_group("Output")
+    output.add_argument("--no-embed", dest="embed", action="store_false",
+                        help="do not change the video; save the subtitle beside it as "
+                             "<movie>.<lang>.srt, which most players load by themselves")
+    output.add_argument("-v", "--verbose", action="store_true",
+                        help="show more messages, such as why a site failed")
+    output.add_argument("-h", "--help", action="help", help="show this help")
+    return ap
+
+
+def main() -> int:
+    ap = argument_parser()
+    if len(sys.argv) == 1:
+        ap.print_help(sys.stderr)
+        return 2
     opts = ap.parse_args()
     languages = opts.languages or [Language.fromietf(DEFAULT_LANGUAGE)]
     movies = expand_movies(opts.movie)

@@ -514,6 +514,11 @@ trap 'exit 130' INT TERM
 
 main() {
     parse_args "$@"
+    # GNOME would suspend an idle machine mid-rip.
+    if [[ -z ${DVD_TO_MKV_INHIBITED:-} ]] && command -v systemd-inhibit >/dev/null; then
+        DVD_TO_MKV_INHIBITED=1 exec systemd-inhibit --what=sleep:idle --who=dvd-to-mkv \
+            --why="Converting DVDs" bash "${BASH_SOURCE[0]}" "$@"
+    fi
     check_tools
     ask_paths
     collect_discs

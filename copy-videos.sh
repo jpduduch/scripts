@@ -447,6 +447,11 @@ trap 'exit 130' INT TERM
 
 main() {
     parse_args "$@"
+    # GNOME would suspend an idle machine mid-copy.
+    if [[ -z ${COPY_VIDEOS_INHIBITED:-} && $DRY_RUN == 0 ]] && command -v systemd-inhibit >/dev/null; then
+        COPY_VIDEOS_INHIBITED=1 exec systemd-inhibit --what=sleep:idle --who=copy-videos \
+            --why="Copying videos" bash "${BASH_SOURCE[0]}" "$@"
+    fi
     local bin
     for bin in lsblk findmnt find stat df od; do
         command -v "$bin" >/dev/null || die "Missing: $bin"

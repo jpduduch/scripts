@@ -223,6 +223,11 @@ parse_args() {
 
 main() {
     parse_args "$@"
+    # GNOME would suspend an idle machine mid-split; the queries are instant.
+    if [[ -z ${BD_INHIBITED:-} && $MODE == split ]] && command -v systemd-inhibit >/dev/null; then
+        BD_INHIBITED=1 exec systemd-inhibit --what=sleep:idle --who=bd-split \
+            --why="Splitting a file for discs" bash "${BASH_SOURCE[0]}" "$@"
+    fi
     [[ -n $VOLUME_SIZE || -x $BD_BURN ]] ||
         die "bd-burn.sh is missing next to this script: $BD_BURN"
     read_volume_size

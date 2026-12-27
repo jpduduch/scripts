@@ -13,7 +13,10 @@
 #      DVD-Video reader, so nothing is mounted. The main title (the longest)
 #      is converted, or the one given with --title, or with --all every
 #      title of --min minutes or more, except a series disc's "play all"
-#      title (the episodes again in a row).
+#      title (the episodes again in a row). With --series, the titles are
+#      matched, in disc order, to a season's episodes on TVmaze (tvmaze.com,
+#      no key needed), and the list can be corrected before anything is
+#      converted; several discs are numbered on from one to the next.
 #   3. Copies the title into an MKV: video, every audio track, every
 #      subtitle track, their languages and the chapters. Nothing is
 #      re-encoded, except DVD LPCM audio, which MKV cannot hold; it becomes
@@ -50,10 +53,19 @@ TITLE=0
 ALL=0
 MIN_MINUTES=5
 OCR=1
+SERIES=""               # with --series: name the MKVs after its episodes
+SEASON=0
+FIRST_EPISODE=1
+YES=0
 OCR_UND=""              # language to OCR untagged subtitle tracks as
 
 DISCS=()                # what to convert: .iso files, DVD folders, devices
 TESS_LANGS=" "          # installed Tesseract languages, space separated
+JOB_SRC=()              # the titles to convert, one entry each: the disc,
+JOB_TITLE=()            # the title's number,
+JOB_LENGTH=()           # its length in seconds
+JOB_FINAL=()            # and the MKV to write
+declare -A EPISODES=()  # episode number -> name, of the season asked for
 WORK=""                 # temporary folder for the subtitle files
 PARTIALS=()             # MKVs being written, deleted if the run stops
 FAILED=0                # titles not converted
@@ -81,6 +93,15 @@ Options:
   -t, --title N      convert title N instead of the main (longest) title
   -a, --all          convert every title of --min minutes or more
   --min MINUTES      shortest title --all converts (default: $MIN_MINUTES)
+  --series NAME      name the MKVs after the series' episodes, looked up on
+                     TVmaze: "Series - S01E05 - Episode name.mkv". Converts
+                     like --all (or the one --title). Shows which title gets
+                     which episode first, to confirm or correct
+  --season N         the season on the disc (needed with --series)
+  --first-episode N  the first episode on the disc (default: 1); with several
+                     discs, on the first one, and the others follow on
+  -y, --yes          with --series: take TVmaze's best match and the list as
+                     it is, asking nothing
   --no-ocr           skip the OCR; keep only the DVD's own subtitle tracks
   --ocr-lang CODE    read subtitle tracks that have no language as this one
                      (an ISO 639-2 code such as eng, por, spa)
@@ -110,18 +131,25 @@ parse_args() {
     local pos=()
     while (($#)); do
         case $1 in
-            -t|--title|--min|--ocr-lang)
+            -t|--title|--min|--ocr-lang|--series|--season|--first-episode)
                 [[ $# -ge 2 ]] || die "$1 needs a value"
                 case $1 in
                     -t|--title) [[ $2 =~ ^[1-9][0-9]?$ ]] || die "--title takes a number from 1 to 99"
                                 TITLE=$2 ;;
                     --min) [[ $2 =~ ^[0-9]+$ ]] || die "--min takes a whole number of minutes"
                            MIN_MINUTES=$2 ;;
+                    --series) [[ $2 == *[![:space:]]* ]] || die "--series takes the series' name"
+                              SERIES=$2 ;;
+                    --season) [[ $2 =~ ^[1-9][0-9]{0,3}$ ]] || die "--season takes a number from 1"
+                              SEASON=$2 ;;
+                    --first-episode) [[ $2 =~ ^[1-9][0-9]{0,3}$ ]] || die "--first-episode takes a number from 1"
+                                     FIRST_EPISODE=$2 ;;
                     --ocr-lang) [[ $2 =~ ^[a-z]{3}$ ]] || die "--ocr-lang takes a 3-letter code such as eng"
                                 OCR_UND=$2 ;;
                 esac
                 shift ;;
             -a|--all) ALL=1 ;;
+            -y|--yes) YES=1 ;;
             --no-ocr) OCR=0 ;;
             -h|--help) usage; exit 0 ;;
             -*) usage >&2; die "Unknown option: $1" ;;
@@ -131,6 +159,13 @@ parse_args() {
     done
     ((${#pos[@]} <= 2)) || die "Too many arguments: give one origin and one destination."
     ((TITLE == 0 || ALL == 0)) || die "--title and --all do not go together."
+    if [[ -n $SERIES ]]; then
+        ((SEASON)) || die "--series needs --season."
+        ((YES)) || [[ -t 0 ]] || die "--series asks to confirm the episodes, and there is no terminal; --yes skips that."
+        ((TITLE)) || ALL=1
+    else
+        ((SEASON == 0 && FIRST_EPISODE == 1)) || die "--season and --first-episode go with --series."
+    fi
     SRC=${pos[0]:-}
     DEST=${pos[1]:-}
 }
@@ -191,6 +226,7 @@ check_tools() {
     for t in mkvmerge mkvextract jq; do
         command -v "$t" >/dev/null || missing+=("$t (sudo dnf install ${t/mkvmerge/mkvtoolnix})")
     done
+    [[ -z $SERIES ]] || command -v curl >/dev/null || missing+=("curl (sudo dnf install curl)")
     if ((OCR)); then
         command -v tesseract >/dev/null ||
             missing+=("tesseract (sudo dnf install tesseract tesseract-langpack-eng)")
@@ -225,7 +261,7 @@ collect_discs() {
                 DISCS+=("$f")
             fi
         done < <(find "$(realpath -- "$SRC")" -mindepth 1 -maxdepth 1 \
-                     \( -type f -iname '*.iso' -o -type d \) -print0 | sort -z)
+                     \( -type f -iname '*.iso' -o -type d \) -print0 | sort -zV)
         ((${#DISCS[@]})) || die "No .iso files or DVD folders in $SRC"
     else
         die "Not a file, folder or drive: $SRC"
@@ -440,10 +476,10 @@ is_play_all() {
               exit !(rest > 0 && d <= len[i] * 0.01) }'
 }
 
-# Converts the chosen titles of one disc, counting failures in FAILED.
-do_disc() {
+# Adds the chosen titles of one disc to the JOB_ lists.
+plan_disc() {
     local src=$1 name n d main=0 longest=0
-    local titles=() lengths=()
+    local titles=() lengths=() final
     name=$(disc_name "$src")
     log "== $src"
     while read -r n d; do
@@ -481,26 +517,155 @@ do_disc() {
         done
     fi
 
-    local size avail final
-    size=$(disc_size "$src")
     for i in "${pick[@]}"; do
         if ((ALL)); then
             final=$DEST/$(printf '%s - title %02d.mkv' "$name" "${titles[i]}")
         else
             final=$DEST/$name.mkv
         fi
-        if [[ -e $final ]]; then
-            log "  $final already exists; skipped."
-            continue
+        JOB_SRC+=("$src"); JOB_TITLE+=("${titles[i]}")
+        JOB_LENGTH+=("${lengths[i]}"); JOB_FINAL+=("$final")
+    done
+}
+
+# Converts entry I of the JOB_ lists, counting a failure in FAILED.
+do_job() {
+    local i=$1 size avail
+    local src=${JOB_SRC[i]} final=${JOB_FINAL[i]}
+    if [[ -e $final ]]; then
+        log "$final already exists; skipped."
+        return
+    fi
+    # The ripped copy and the one with the OCR tracks exist side by side
+    # for a moment.
+    size=$(disc_size "$src")
+    avail=$(free_space)
+    if ((size > 0 && avail < 2 * size)); then
+        log "$final: not enough space in $DEST: $(human "$avail") free, up to $(human $((2 * size))) needed."
+        FAILED=$((FAILED + 1)); return
+    fi
+    convert "$src" "${JOB_TITLE[i]}" "${JOB_LENGTH[i]}" "$final" || FAILED=$((FAILED + 1))
+}
+
+tvmaze() {
+    local path=$1; shift
+    curl -fsS -m 30 --retry 2 -G "$@" "https://api.tvmaze.com/$path" ||
+        die "TVmaze did not answer; nothing was converted."
+}
+
+# Finds SERIES on TVmaze (asking which, when several match), sets it to the
+# name used there and fills EPISODES.
+find_series() {
+    local json count n=1 i id number name
+    json=$(tvmaze search/shows --data-urlencode "q=$SERIES")
+    count=$(jq length <<<"$json")
+    ((count)) || die "TVmaze has no series called \"$SERIES\"."
+    if ((count > 1 && !YES)); then
+        jq -r 'to_entries[] | .value.show as $s | "  \(.key + 1)) \($s.name) (" +
+               ([($s.premiered // "?")[:4], ($s.network // $s.webChannel // {}).country.name // empty] | join(", ")) + ")"' <<<"$json" >&2
+        while :; do
+            read -r -p "Which series? [1] " n || die "No series chosen."
+            n=${n:-1}
+            [[ $n =~ ^[1-9][0-9]?$ ]] && ((n <= count)) && break
+        done
+    fi
+    i=$((n - 1))
+    id=$(jq -r --argjson i "$i" '.[$i].show.id' <<<"$json")
+    SERIES=$(jq -r --argjson i "$i" '.[$i].show.name' <<<"$json")
+    json=$(tvmaze "shows/$id/episodes")
+    while IFS=$'\t' read -r number name; do
+        [[ -z $number ]] || EPISODES[$number]=$name
+    done < <(jq -r --argjson s "$SEASON" \
+        '.[] | select(.season == $s and .number != null) | "\(.number)\t\(.name)"' <<<"$json")
+    ((${#EPISODES[@]})) ||
+        die "TVmaze has no season $SEASON of $SERIES (it has: $(jq -r '[.[].season] | unique | join(", ")' <<<"$json"))."
+    log "$SERIES, season $SEASON: ${#EPISODES[@]} episodes on TVmaze."
+}
+
+# episode_name FIRST COUNT: the MKV's name, without the extension. Characters
+# that Windows drives and shares refuse are replaced or left out.
+episode_name() {
+    local first=$1 count=$2 e code title="" name
+    code=$(printf 'S%02dE%02d' "$SEASON" "$first")
+    ((count == 1)) || code+=$(printf -- '-E%02d' $((first + count - 1)))
+    for ((e = first; e < first + count; e++)); do
+        [[ -z ${EPISODES[$e]:-} ]] || title+="${title:+ & }${EPISODES[$e]}"
+    done
+    name="$SERIES - $code${title:+ - $title}"
+    name=${name//: / - }
+    name=${name//[\/:\\|]/-}
+    name=${name//[\"*<>?]/}
+    # File names stop at 255 bytes, and the partial files' are longer.
+    while (($(printf '%s' "$name" | wc -c) > 230)); do name=${name%?}; done
+    printf '%s' "$name"
+}
+
+# Gives each job an episode, shows the list, lets the user correct it, and
+# sets JOB_FINAL. Jobs marked as not an episode are dropped.
+name_episodes() {
+    # Job i is episode start[i] and the next count[i] - 1; 0 leaves it out.
+    local start=() count=() i answer row disc name note bad
+    local -A seen
+    for i in "${!JOB_SRC[@]}"; do
+        start+=($((FIRST_EPISODE + i))); count+=(1)
+    done
+    while :; do
+        disc=""; bad=""; seen=()
+        for i in "${!JOB_SRC[@]}"; do
+            if [[ ${JOB_SRC[i]} != "$disc" ]]; then
+                disc=${JOB_SRC[i]}
+                printf '\n%s\n' "$disc" >&2
+            fi
+            if ((count[i])); then
+                name=$(episode_name "${start[i]}" "${count[i]}")
+                JOB_FINAL[i]=$DEST/$name.mkv
+                note=""
+                for ((row = start[i]; row < start[i] + count[i]; row++)); do
+                    [[ -n ${EPISODES[$row]:-} ]] || note="   (episode $row is not on TVmaze)"
+                    [[ -z ${seen[$row]:-} ]] || bad=$row
+                    seen[$row]=1
+                done
+            else
+                name="(left out)"; note=""
+            fi
+            printf '  %2d) title %-2s %7s  ->  %s%s\n' $((i + 1)) "${JOB_TITLE[i]}" \
+                "$(minutes "${JOB_LENGTH[i]%.*}")" "$name" "$note" >&2
+        done
+        echo >&2
+        [[ -z $bad ]] || log "Episode $bad is on the list twice."
+        if ((YES)); then break; fi
+        cat >&2 <<'HELP'
+Enter converts these. To correct a line (the ones after it follow on):
+  3 7     line 3 is episode 7        3 7-8   line 3 is episodes 7 and 8
+  3 -     leave line 3 out           q       quit
+HELP
+        read -r -p "> " answer || die "Not confirmed; nothing was converted."
+        if [[ -z $answer ]]; then
+            [[ -n $bad ]] || break
+        elif [[ $answer == [qQ] ]]; then
+            log "Nothing was converted."; exit 0
+        elif [[ $answer =~ ^\ *([1-9][0-9]{0,3})\ +(-|([1-9][0-9]{0,3})(-([1-9][0-9]{0,3}))?)\ *$ ]] &&
+             ((BASH_REMATCH[1] <= ${#JOB_SRC[@]})); then
+            i=$((BASH_REMATCH[1] - 1))
+            if [[ ${BASH_REMATCH[2]} == - ]]; then
+                count[i]=0
+            else
+                row=${BASH_REMATCH[5]:-${BASH_REMATCH[3]}}
+                if ((row < BASH_REMATCH[3] || row > BASH_REMATCH[3] + 9)); then
+                    log "Not a range of episodes: ${BASH_REMATCH[2]}"; continue
+                fi
+                start[i]=${BASH_REMATCH[3]}
+                count[i]=$((row - start[i] + 1))
+            fi
+            for ((i++; i < ${#JOB_SRC[@]}; i++)); do
+                start[i]=$((start[i - 1] + count[i - 1]))
+            done
+        else
+            log "Not understood: $answer"
         fi
-        # The ripped copy and the one with the OCR tracks exist side by side
-        # for a moment.
-        avail=$(free_space)
-        if ((size > 0 && avail < 2 * size)); then
-            log "  not enough space in $DEST: $(human "$avail") free, up to $(human $((2 * size))) needed."
-            FAILED=$((FAILED + 1)); continue
-        fi
-        convert "$src" "${titles[i]}" "${lengths[i]}" "$final" || FAILED=$((FAILED + 1))
+    done
+    for i in "${!count[@]}"; do
+        ((count[i])) || unset "JOB_SRC[i]" "JOB_TITLE[i]" "JOB_LENGTH[i]" "JOB_FINAL[i]"
     done
 }
 
@@ -525,9 +690,18 @@ main() {
     WORK=$(mktemp -d "${TMPDIR:-/tmp}/dvd-to-mkv.XXXXXX")
     log "${#DISCS[@]} DVD(s) -> $DEST (ffmpeg: $FFMPEG)"
 
-    local src
+    local src i
+    [[ -z $SERIES ]] || find_series
     for src in "${DISCS[@]}"; do
-        do_disc "$src"
+        plan_disc "$src"
+    done
+    if [[ -n $SERIES ]]; then
+        # A disc left out would give the next ones the wrong episodes.
+        ((FAILED == 0)) || die "Not every disc could be read, so the episodes cannot be numbered; nothing was converted."
+        ((${#JOB_SRC[@]} == 0)) || name_episodes
+    fi
+    for i in "${!JOB_SRC[@]}"; do
+        do_job "$i"
     done
     if ((FAILED)); then
         log "Finished with $FAILED title(s) not converted (see above)."

@@ -16,7 +16,11 @@
 #      title (the episodes again in a row). With --series, the titles are
 #      matched, in disc order, to a season's episodes on TVmaze (tvmaze.com,
 #      no key needed), and the list can be corrected before anything is
-#      converted; several discs are numbered on from one to the next.
+#      converted; several discs are numbered on from one to the next. A
+#      picture of each episode's first minute, where its title card is, is
+#      opened beside the list. With --split-chapters, every chapter of --min
+#      minutes or more becomes an MKV of its own, for discs that hold all
+#      the episodes in one title.
 #   3. Copies the title into an MKV: video, every audio track, every
 #      subtitle track, their languages and the chapters. Nothing is
 #      re-encoded, except DVD LPCM audio, which MKV cannot hold; it becomes
@@ -57,15 +61,17 @@ SERIES=""               # with --series: name the MKVs after its episodes
 SEASON=0
 FIRST_EPISODE=1
 YES=0
+SPLIT=0                 # one MKV per chapter
 OCR_UND=""              # language to OCR untagged subtitle tracks as
 
 DISCS=()                # what to convert: .iso files, DVD folders, devices
 TESS_LANGS=" "          # installed Tesseract languages, space separated
 JOB_SRC=()              # the titles to convert, one entry each: the disc,
 JOB_TITLE=()            # the title's number,
-JOB_LENGTH=()           # its length in seconds
+JOB_CHAPTER=()          # the only chapter to take (0 = the whole title),
+JOB_LENGTH=()           # the length in seconds
 JOB_FINAL=()            # and the MKV to write
-declare -A EPISODES=()  # episode number -> name, of the season asked for
+declare -A EPISODES=()  # "season:episode" -> name
 WORK=""                 # temporary folder for the subtitle files
 PARTIALS=()             # MKVs being written, deleted if the run stops
 FAILED=0                # titles not converted
@@ -93,10 +99,13 @@ Options:
   -t, --title N      convert title N instead of the main (longest) title
   -a, --all          convert every title of --min minutes or more
   --min MINUTES      shortest title --all converts (default: $MIN_MINUTES)
+  --split-chapters   make each chapter of --min minutes or more an MKV of its
+                     own, for discs with all the episodes in one title
   --series NAME      name the MKVs after the series' episodes, looked up on
                      TVmaze: "Series - S01E05 - Episode name.mkv". Converts
                      like --all (or the one --title). Shows which title gets
-                     which episode first, to confirm or correct
+                     which episode first, to confirm or correct, and opens
+                     a picture of how each one starts (the title cards)
   --season N         the season on the disc (needed with --series)
   --first-episode N  the first episode on the disc (default: 1); with several
                      discs, on the first one, and the others follow on
@@ -149,6 +158,7 @@ parse_args() {
                 esac
                 shift ;;
             -a|--all) ALL=1 ;;
+            --split-chapters) SPLIT=1 ;;
             -y|--yes) YES=1 ;;
             --no-ocr) OCR=0 ;;
             -h|--help) usage; exit 0 ;;
@@ -309,11 +319,18 @@ disc_size() {
 
 free_space() { df -B1 --output=avail -- "$DEST" | tail -1 | tr -d ' '; }
 
-# Copies one title into an MKV with ffmpeg.
+# Prints "number duration-in-seconds" for each chapter of a title.
+list_chapters() {
+    "$FFPROBE" -v error -f dvdvideo -title "$2" -show_entries chapter=start_time,end_time \
+        -of csv=p=0 -i "$1" 2>/dev/null | awk -F, '{ printf "%d %.3f\n", NR, $2 - $1 }'
+}
+
+# Copies one title, or one CHAPTER of it (0 = all), into an MKV with ffmpeg.
 rip_title() {
-    local src=$1 title=$2 out=$3 i extra=() codecs=()
+    local src=$1 title=$2 chapter=$3 out=$4 range=() i extra=() codecs=()
     mapfile -t codecs < <("$FFPROBE" -v error -f dvdvideo -title "$title" -select_streams a \
                               -show_entries stream=codec_name -of csv=p=0 -i "$src" 2>/dev/null)
+    ((chapter == 0)) || range=(-chapter_start "$chapter" -chapter_end "$chapter")
     for i in "${!codecs[@]}"; do
         if [[ ${codecs[i]} == pcm_dvd ]]; then
             extra+=("-c:a:$i" flac)
@@ -328,7 +345,7 @@ rip_title() {
     for preindex in 1 0; do
         rc=0
         "$FFMPEG" -nostdin -hide_banner -v error -stats \
-            -f dvdvideo -preindex "$preindex" -title "$title" -i "$src" \
+            -f dvdvideo -preindex "$preindex" -title "$title" "${range[@]}" -i "$src" \
             -map 0 -c copy "${extra[@]}" -disposition:s 0 \
             -f matroska -y "$out" || rc=$?
         if [[ -s $out ]] || ((preindex == 0)); then break; fi
@@ -427,16 +444,16 @@ ocr_and_mux() {
     rm -f -- "$in"
 }
 
-# Converts one title of a disc. Returns 1 on failure.
+# Converts one title, or one chapter of it, of a disc. Returns 1 on failure.
 convert() {
-    local src=$1 title=$2 length=$3 final=$4
+    local src=$1 title=$2 chapter=$3 length=$4 final=$5
     local base=${final##*/}
     local ripped=$DEST/.${base%.mkv}.rip.mkv
     local muxed=$DEST/.${base%.mkv}.part.mkv
     PARTIALS=("$ripped" "$muxed")
 
-    log "Title $title ($(minutes "$length")) -> $final"
-    if ! rip_title "$src" "$title" "$ripped"; then
+    log "$(job_label "$title" "$chapter" | sed 's/^t/T/') ($(minutes "$length")) -> $final"
+    if ! rip_title "$src" "$title" "$chapter" "$ripped"; then
         log "  ffmpeg failed. (An encrypted disc? See --help.)"
         rm -f -- "$ripped"; return 1
     fi
@@ -474,6 +491,31 @@ is_play_all() {
     printf '%s\n' "$@" | awk -v i="$i" '{ len[NR - 1] = $1; total += $1 }
         END { rest = total - len[i]; d = len[i] - rest; if (d < 0) d = -d
               exit !(rest > 0 && d <= len[i] * 0.01) }'
+}
+
+job_label() { printf 'title %s' "$1"; (($2 == 0)) || printf ' chapter %s' "$2"; }
+
+add_job() {
+    JOB_SRC+=("$1"); JOB_TITLE+=("$2"); JOB_CHAPTER+=("$3"); JOB_LENGTH+=("$4"); JOB_FINAL+=("$5")
+}
+
+# Adds each chapter of --min minutes or more as a job. Returns 1, adding
+# nothing, when there are not at least two: the title is one episode.
+add_chapters() {
+    local src=$1 title=$2 final=$3 n d i chapters=() lengths=() short=""
+    while read -r n d; do
+        if awk -v d="$d" -v m="$MIN_MINUTES" 'BEGIN { exit !(d >= m * 60) }'; then
+            chapters+=("$n"); lengths+=("$d")
+        else
+            short+="${short:+, }$n ($(minutes "$d"))"
+        fi
+    done < <(list_chapters "$src" "$title")
+    ((${#chapters[@]} >= 2)) || return 1
+    [[ -z $short ]] || log "  title $title: chapter(s) shorter than $MIN_MINUTES minutes left out: $short."
+    for i in "${!chapters[@]}"; do
+        add_job "$src" "$title" "${chapters[i]}" "${lengths[i]}" \
+            "${final%.mkv}$(printf ' - chapter %02d.mkv' "${chapters[i]}")"
+    done
 }
 
 # Adds the chosen titles of one disc to the JOB_ lists.
@@ -523,8 +565,12 @@ plan_disc() {
         else
             final=$DEST/$name.mkv
         fi
-        JOB_SRC+=("$src"); JOB_TITLE+=("${titles[i]}")
-        JOB_LENGTH+=("${lengths[i]}"); JOB_FINAL+=("$final")
+        if [[ -n $SERIES ]] && ((!SPLIT && ${lengths[i]%.*} > 3600)); then
+            log "  title ${titles[i]} runs $(minutes "${lengths[i]%.*}"); if it holds several episodes, --split-chapters separates them."
+        fi
+        if ! ((SPLIT)) || ! add_chapters "$src" "${titles[i]}" "$final"; then
+            add_job "$src" "${titles[i]}" 0 "${lengths[i]}" "$final"
+        fi
     done
 }
 
@@ -544,7 +590,7 @@ do_job() {
         log "$final: not enough space in $DEST: $(human "$avail") free, up to $(human $((2 * size))) needed."
         FAILED=$((FAILED + 1)); return
     fi
-    convert "$src" "${JOB_TITLE[i]}" "${JOB_LENGTH[i]}" "$final" || FAILED=$((FAILED + 1))
+    convert "$src" "${JOB_TITLE[i]}" "${JOB_CHAPTER[i]}" "${JOB_LENGTH[i]}" "$final" || FAILED=$((FAILED + 1))
 }
 
 tvmaze() {
@@ -573,99 +619,170 @@ find_series() {
     id=$(jq -r --argjson i "$i" '.[$i].show.id' <<<"$json")
     SERIES=$(jq -r --argjson i "$i" '.[$i].show.name' <<<"$json")
     json=$(tvmaze "shows/$id/episodes")
+    n=0
     while IFS=$'\t' read -r number name; do
-        [[ -z $number ]] || EPISODES[$number]=$name
-    done < <(jq -r --argjson s "$SEASON" \
-        '.[] | select(.season == $s and .number != null) | "\(.number)\t\(.name)"' <<<"$json")
-    ((${#EPISODES[@]})) ||
+        [[ -n $number ]] || continue
+        EPISODES[$number]=$name
+        [[ $number != "$SEASON":* ]] || n=$((n + 1))
+    done < <(jq -r '.[] | select(.number != null) | "\(.season):\(.number)\t\(.name)"' <<<"$json")
+    ((n)) ||
         die "TVmaze has no season $SEASON of $SERIES (it has: $(jq -r '[.[].season] | unique | join(", ")' <<<"$json"))."
-    log "$SERIES, season $SEASON: ${#EPISODES[@]} episodes on TVmaze."
+    log "$SERIES, season $SEASON: $n episodes on TVmaze."
 }
 
-# episode_name FIRST COUNT: the MKV's name, without the extension. Characters
-# that Windows drives and shares refuse are replaced or left out.
-episode_name() {
-    local first=$1 count=$2 e code title="" name
-    code=$(printf 'S%02dE%02d' "$SEASON" "$first")
-    ((count == 1)) || code+=$(printf -- '-E%02d' $((first + count - 1)))
-    for ((e = first; e < first + count; e++)); do
-        [[ -z ${EPISODES[$e]:-} ]] || title+="${title:+ & }${EPISODES[$e]}"
-    done
-    name="$SERIES - $code${title:+ - $title}"
+# A name without the characters that Windows drives and shares refuse, and
+# short enough: file names stop at 255 bytes, and the partial files' are longer.
+clean_name() {
+    local name=$1
     name=${name//: / - }
     name=${name//[\/:\\|]/-}
     name=${name//[\"*<>?]/}
-    # File names stop at 255 bytes, and the partial files' are longer.
     while (($(printf '%s' "$name" | wc -c) > 230)); do name=${name%?}; done
     printf '%s' "$name"
+}
+
+# episode_name SEASON FIRST LAST: the MKV's name, without the extension.
+episode_name() {
+    local season=$1 first=$2 last=$3 e code title=""
+    code=$(printf 'S%02dE%02d' "$season" "$first")
+    ((last == first)) || code+=$(printf -- '-E%02d' "$last")
+    for ((e = first; e <= last; e++)); do
+        [[ -z ${EPISODES[$season:$e]:-} ]] || title+="${title:+ & }${EPISODES[$season:$e]}"
+    done
+    clean_name "$SERIES - $code${title:+ - $title}"
+}
+
+# Makes a picture per disc with the first 52 seconds of each job, numbered as in the list, and opens it: the title cards say
+# which episode is which. A card may be gone by the 3rd second, so seconds 1
+# and 2 are in it too, then every 2nd one; the start itself is mostly black.
+# Only a help, so a failure is not an error.
+show_cards() {
+    local i disc=0 dir="" range picture pictures=()
+    log "Making a picture of how each one starts..."
+    for i in "${!JOB_SRC[@]}"; do
+        if ((i == 0)) || [[ ${JOB_SRC[i]} != "${JOB_SRC[i - 1]}" ]]; then
+            disc=$((disc + 1)); dir=$WORK/cards-$disc
+            mkdir -p -- "$dir"
+        fi
+        range=()
+        ((JOB_CHAPTER[i] == 0)) || range=(-chapter_start "${JOB_CHAPTER[i]}" -chapter_end "${JOB_CHAPTER[i]}")
+        "$FFMPEG" -nostdin -v quiet -f dvdvideo -title "${JOB_TITLE[i]}" "${range[@]}" -i "${JOB_SRC[i]}" \
+            -t 53 -an -sn -vf "fps=1,select='gt(n,0)*(lt(n,3)+not(mod(n,2)))',scale=160:120,tile=9x3,pad=iw+60:ih+4:60:0,drawtext=text=$((i + 1)):fontsize=36:fontcolor=yellow:x=6:y=6" \
+            -frames:v 1 -y "$dir/$(printf '%03d' $((i + 1))).png" || true
+    done
+    for ((i = 1; i <= disc; i++)); do
+        dir=$WORK/cards-$i; picture=$WORK/disc-$i.png
+        range=("$dir"/*.png)
+        [[ -e ${range[0]} ]] || continue
+        "$FFMPEG" -nostdin -v quiet -pattern_type glob -i "$dir/*.png" \
+            -vf "tile=1x${#range[@]}" -frames:v 1 -y "$picture" && pictures+=("$picture")
+    done
+    if ((${#pictures[@]} == 0)); then
+        log "  could not make it."
+        return
+    fi
+    for picture in "${pictures[@]}"; do
+        log "  $picture"
+        if [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] && command -v xdg-open >/dev/null; then
+            setsid -f xdg-open "$picture" >/dev/null 2>&1 </dev/null || true
+        fi
+    done
 }
 
 # Gives each job an episode, shows the list, lets the user correct it, and
 # sets JOB_FINAL. Jobs marked as not an episode are dropped.
 name_episodes() {
-    # Job i is episode start[i] and the next count[i] - 1; 0 leaves it out.
-    local start=() count=() i answer row disc name note bad
-    local -A seen
-    for i in "${!JOB_SRC[@]}"; do
-        start+=($((FIRST_EPISODE + i))); count+=(1)
-    done
+    # What was typed for a line: "season:first:last", "-" (left out) or
+    # "=Name". A line with nothing typed follows on from the one before.
+    local -A typed=() seen
+    local i e disc name note bad next season first last spec answer words word new
+    ((YES)) || show_cards
     while :; do
-        disc=""; bad=""; seen=()
+        disc=""; bad=""; seen=(); next=$FIRST_EPISODE
         for i in "${!JOB_SRC[@]}"; do
             if [[ ${JOB_SRC[i]} != "$disc" ]]; then
                 disc=${JOB_SRC[i]}
                 printf '\n%s\n' "$disc" >&2
             fi
-            if ((count[i])); then
-                name=$(episode_name "${start[i]}" "${count[i]}")
+            spec=${typed[$i]:-$SEASON:$next:$next}; note=""
+            case $spec in
+                -) name="" ;;
+                =*) name=$(clean_name "$SERIES - ${spec:1}") ;;
+                *) IFS=: read -r season first last <<<"$spec"
+                   # Another season's episode does not move the numbering.
+                   ((season != SEASON)) || next=$((last + 1))
+                   name=$(episode_name "$season" "$first" "$last")
+                   for ((e = first; e <= last; e++)); do
+                       [[ -n ${EPISODES[$season:$e]:-} ]] || note="   (S${season}E$e is not on TVmaze)"
+                       [[ -z ${seen[$season:$e]:-} ]] || bad="S${season}E$e"
+                       seen[$season:$e]=1
+                   done ;;
+            esac
+            if [[ -n $name ]]; then
+                [[ -z ${seen[$name]:-} ]] || bad=$name
+                seen[$name]=1
                 JOB_FINAL[i]=$DEST/$name.mkv
-                note=""
-                for ((row = start[i]; row < start[i] + count[i]; row++)); do
-                    [[ -n ${EPISODES[$row]:-} ]] || note="   (episode $row is not on TVmaze)"
-                    [[ -z ${seen[$row]:-} ]] || bad=$row
-                    seen[$row]=1
-                done
             else
-                name="(left out)"; note=""
+                JOB_FINAL[i]=""
             fi
-            printf '  %2d) title %-2s %7s  ->  %s%s\n' $((i + 1)) "${JOB_TITLE[i]}" \
-                "$(minutes "${JOB_LENGTH[i]%.*}")" "$name" "$note" >&2
+            printf '  %2d) %-19s %7s  ->  %s%s\n' $((i + 1)) "$(job_label "${JOB_TITLE[i]}" "${JOB_CHAPTER[i]}")" \
+                "$(minutes "${JOB_LENGTH[i]%.*}")" "${name:-(left out)}" "$note" >&2
         done
         echo >&2
-        [[ -z $bad ]] || log "Episode $bad is on the list twice."
-        if ((YES)); then break; fi
+        [[ -z $bad ]] || log "On the list twice: $bad"
+        if ((YES)); then
+            [[ -z $bad ]] || die "Nothing was converted."
+            break
+        fi
         cat >&2 <<'HELP'
-Enter converts these. To correct a line (the ones after it follow on):
-  3 7     line 3 is episode 7        3 7-8   line 3 is episodes 7 and 8
-  3 -     leave line 3 out           q       quit
+Enter converts these. To correct, type a line's number and what it is:
+  3 7      episode 7; the lines after it   3 7-8     episodes 7 and 8
+           follow on, unless typed too     3 -       left out
+  3 2x31   episode 31 of season 2          3 =Name   not on TVmaze: this name
+  3 7 5 2x31 -   lines 3, 4, 5 and 6       q         quit
 HELP
         read -r -p "> " answer || die "Not confirmed; nothing was converted."
-        if [[ -z $answer ]]; then
+        read -r -a words <<<"$answer"
+        if ((${#words[@]} == 0)); then
             [[ -n $bad ]] || break
-        elif [[ $answer == [qQ] ]]; then
+            continue
+        elif [[ ${words[0]} == [qQ] ]]; then
             log "Nothing was converted."; exit 0
-        elif [[ $answer =~ ^\ *([1-9][0-9]{0,3})\ +(-|([1-9][0-9]{0,3})(-([1-9][0-9]{0,3}))?)\ *$ ]] &&
-             ((BASH_REMATCH[1] <= ${#JOB_SRC[@]})); then
-            i=$((BASH_REMATCH[1] - 1))
-            if [[ ${BASH_REMATCH[2]} == - ]]; then
-                count[i]=0
-            else
-                row=${BASH_REMATCH[5]:-${BASH_REMATCH[3]}}
-                if ((row < BASH_REMATCH[3] || row > BASH_REMATCH[3] + 9)); then
-                    log "Not a range of episodes: ${BASH_REMATCH[2]}"; continue
-                fi
-                start[i]=${BASH_REMATCH[3]}
-                count[i]=$((row - start[i] + 1))
-            fi
-            for ((i++; i < ${#JOB_SRC[@]}; i++)); do
-                start[i]=$((start[i - 1] + count[i - 1]))
-            done
+        fi
+        if ! [[ ${words[0]} =~ ^[1-9][0-9]{0,3}$ ]] || ((${#words[@]} < 2)); then
+            log "Not understood: $answer"; continue
+        fi
+        new=()
+        if [[ ${words[1]} == =* ]]; then
+            name=${answer#*=}
+            name=${name#"${name%%[![:space:]]*}"}; name=${name%"${name##*[![:space:]]}"}
+            [[ -n $name ]] || { log "No name after the =."; continue; }
+            new=("=$name")
         else
-            log "Not understood: $answer"
+            for word in "${words[@]:1}"; do
+                if [[ $word == - ]]; then
+                    new+=(-)
+                elif [[ $word =~ ^(([0-9]{1,4})[xX])?([1-9][0-9]{0,3})(-([1-9][0-9]{0,3}))?$ ]]; then
+                    first=${BASH_REMATCH[3]}; last=${BASH_REMATCH[5]:-$first}
+                    season=$((10#${BASH_REMATCH[2]:-$SEASON}))
+                    ((last >= first && last < first + 10)) || { new=(); break; }
+                    new+=("$season:$first:$last")
+                else
+                    new=(); break
+                fi
+            done
+        fi
+        if ((${#new[@]} == 0)); then
+            log "Not understood: $word"
+        elif ((words[0] - 1 + ${#new[@]} > ${#JOB_SRC[@]})); then
+            log "The list has only ${#JOB_SRC[@]} lines."
+        else
+            for i in "${!new[@]}"; do typed[$((words[0] - 1 + i))]=${new[i]}; done
         fi
     done
-    for i in "${!count[@]}"; do
-        ((count[i])) || unset "JOB_SRC[i]" "JOB_TITLE[i]" "JOB_LENGTH[i]" "JOB_FINAL[i]"
+    for i in "${!JOB_FINAL[@]}"; do
+        [[ -n ${JOB_FINAL[i]} ]] ||
+            unset "JOB_SRC[i]" "JOB_TITLE[i]" "JOB_CHAPTER[i]" "JOB_LENGTH[i]" "JOB_FINAL[i]"
     done
 }
 

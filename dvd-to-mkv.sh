@@ -459,11 +459,15 @@ convert() {
     fi
 
     # The copy must run the length of the title; a damaged image stops early.
+    # A longer one is whole: past a damaged cell at the end, the reader can
+    # run on into what follows on the disc (spare credits, say).
     local got
     got=$("$FFPROBE" -v error -show_entries format=duration -of csv=p=0 -i "$ripped" 2>/dev/null || echo 0)
-    if ! awk -v a="$got" -v b="$length" 'BEGIN { d = a - b; if (d < 0) d = -d; exit !(d <= 10 || d <= b * 0.02) }'; then
+    if ! awk -v a="$got" -v b="$length" 'BEGIN { d = b - a; exit !(d <= 10 || d <= b * 0.02) }'; then
         log "  the copy runs $(minutes "${got%.*}"), the title $(minutes "${length%.*}"): incomplete; left out."
         rm -f -- "$ripped"; return 1
+    elif awk -v a="$got" -v b="$length" 'BEGIN { d = a - b; exit !(d > 10 && d > b * 0.02) }'; then
+        log "  the copy runs $(minutes "${got%.*}"), the title $(minutes "${length%.*}"): kept whole, but see what the end holds."
     fi
 
     if ((OCR)); then

@@ -486,15 +486,24 @@ convert() {
         jq -r '[.tracks[] | .type] | "\(map(select(. == "audio")) | length) audio, \(map(select(. == "subtitles")) | length) subtitle track(s)"')"
 }
 
-# is_play_all I LENGTH...: true when title I runs as long as all the other
-# titles together (within 1%), with at least two of them: a series disc's
-# "play all", the episodes again in a row.
+# is_play_all I LENGTH...: true when title I runs as long as a run of
+# consecutive other titles (within 1%): a series disc's "play all", the
+# episodes again in a row. The run must hold at least two titles and more than
+# half of the others; the rest may be extras. A double-length episode that
+# happens to last as long as two others is not mistaken for one.
 is_play_all() {
     local i=$1; shift
     (($# >= 3)) || return 1
-    printf '%s\n' "$@" | awk -v i="$i" '{ len[NR - 1] = $1; total += $1 }
-        END { rest = total - len[i]; d = len[i] - rest; if (d < 0) d = -d
-              exit !(rest > 0 && d <= len[i] * 0.01) }'
+    printf '%s\n' "$@" | awk -v i="$i" 'NR - 1 != i { len[n++] = $1 } NR - 1 == i { all = $1 }
+        END { for (a = 0; a < n; a++) {
+                  sum = 0
+                  for (b = a; b < n; b++) {
+                      sum += len[b]; count = b - a + 1
+                      d = all - sum; if (d < 0) d = -d
+                      if (count >= 2 && count * 2 > n && d <= all * 0.01) exit 0
+                  }
+              }
+              exit 1 }'
 }
 
 job_label() { printf 'title %s' "$1"; (($2 == 0)) || printf ' chapter %s' "$2"; }
@@ -542,7 +551,7 @@ plan_disc() {
         for i in "${!titles[@]}"; do
             awk -v d="${lengths[i]}" -v m="$MIN_MINUTES" 'BEGIN { exit !(d >= m * 60) }' || continue
             if is_play_all "$i" "${lengths[@]}"; then
-                log "  title ${titles[i]} ($(minutes "${lengths[i]%.*}")) is the other titles played in a row; skipped (--title ${titles[i]} converts it)."
+                log "  title ${titles[i]} ($(minutes "${lengths[i]%.*}")) is other titles played in a row; skipped (--title ${titles[i]} converts it)."
                 continue
             fi
             pick+=("$i")
@@ -559,7 +568,7 @@ plan_disc() {
         log "  ${#titles[@]} title(s); the main one is title $main ($(minutes "${longest%.*}"))."
         for i in "${!titles[@]}"; do
             [[ ${titles[i]} == "$main" ]] && is_play_all "$i" "${lengths[@]}" &&
-                log "  it is the other titles played in a row (episodes?); --all converts them one by one."
+                log "  it is other titles played in a row (episodes?); --all converts them one by one."
         done
     fi
 

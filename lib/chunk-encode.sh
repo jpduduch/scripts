@@ -184,8 +184,10 @@ ce_score() {
     cut="trim=end_frame=$CE_LEN,settb=1/25,setpts=N"
     if [ -z "$CE_CAMBI_EOTF" ]; then
         graph="[0:v]$cut,$CE_SCORE_PREP[d];[1:v]$cut,$CE_SCORE_PREP[r];[d][r]libvmaf=${model}n_threads=$THREADS:n_subsample=$CE_MEASURE_EVERY:feature=name=cambi:log_fmt=json:log_path=$vlog"
+        # -an -sn: ffmpeg would otherwise add the audio to the null output, and
+        # decode it to the end of the film (26 s a try instead of 1, with DTS).
         quiet "$CE_FFMPEG" -nostdin -v error "${d_in[@]}" "${CE_IN[@]}" -lavfi "$graph" \
-            -f null - || { rm -f -- "$vlog"; return 1; }
+            -an -sn -f null - || { rm -f -- "$vlog"; return 1; }
     else
         # VMAF on the prepared frames; CAMBI (alone: no model) on the 10-bit
         # frames as they are, with the given transfer curve.

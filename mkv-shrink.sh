@@ -10,6 +10,11 @@
 # before this one.
 #
 # Per file, by default:
+#   0. Samples: up to 9 pieces of 10 seconds, spread over the film, are encoded
+#      and measured at two settings each, a minute or two, to guess what the
+#      whole would come to. Only a film whose guess is far (25 %) above what
+#      --min-saving asks is left alone there; otherwise every block is measured
+#      as below, and the samples count for nothing.
 #   1. Blocks: the video is split at shot changes (ffmpeg's scdet) and at its
 #      chapters into blocks of about --block-seconds, each ending on a cut.
 #   2. Each block is encoded on its own at a constant-quality setting (NVENC's
@@ -39,8 +44,13 @@
 #      again) with every other stream of the original.
 #      A block may come out bigger than the same stretch of the original
 #      (grain is costly to keep); only the total counts.
-#   4. Left alone: a block nothing passes, even at CQ 4 (x265: CRF 6), or a
-#      total that saves less than --min-saving percent.
+#   4. Rescued: a block nothing passes, even at CQ 4 (x265: CRF 6), is
+#      searched again with looser limits (--rescue-loss on average, 6 points in
+#      its worst 2 seconds; banding as before), so that one hard minute does not
+#      cost the whole film. At most 1 block in 20 (and always one): with more,
+#      the film is hard, not the block. The tag names the blocks.
+#   5. Left alone: a film with a block that cannot be rescued, or a total that
+#      saves less than --min-saving percent.
 # --crf N or --kbps N skip all that and encode the whole file at one setting.
 #
 # Then, for every file:
@@ -74,6 +84,15 @@ CAMBI_MARGIN=0.5
 BLOCK_SECONDS=60
 MEASURE_EVERY=3
 MIN_SAVING=20
+# A block that fails even at the lowest setting: the limits it gets then, and
+# how many blocks may (percent, at least one).
+RESCUE_LOSS=3
+RESCUE_LOW_LOSS=6
+RESCUE_PCT=5
+# Samples first; the file is left alone when their estimate is this many
+# percent over the most --min-saving allows.
+SAMPLE=yes
+SAMPLE_MARGIN=25
 
 MODE=analysis          # analysis | crf | kbps
 FIXED_Q=""
@@ -109,7 +128,8 @@ quality allows, and replaces each original once the encode is checked.
 Only the video changes: every other track is copied as it is
 (mkv-strip-tracks.sh, run first, chooses which tracks to keep).
 
-The video is split at shot changes into blocks of ~$BLOCK_SECONDS s; each block
+A few short samples are tried first (a minute or two at 1080p): a film they show
+far from saving enough is left alone at once. The video is split at shot changes into blocks of ~$BLOCK_SECONDS s; each block
 is encoded and compared, whole, with the original, and the smallest encode
 that passes the limits below is kept. Files done are tagged and skipped on
 the next run; an interrupted file resumes at its block, and a file the
@@ -126,6 +146,10 @@ Quality limits:
                      (default $MAX_LOW_LOSS)
   --cambi-max N      banding (CAMBI) at most N, unless the original already
                      has more (default $CAMBI_MAX)
+  --rescue-loss N    a block that fails even at the lowest CQ may lose N on
+                     average and $RESCUE_LOW_LOSS in its worst 2 s instead, for at most
+                     $RESCUE_PCT% of the blocks (at least one); the tag names them
+                     (default $RESCUE_LOSS; 0, or no more than --max-loss: never)
   --min-saving PCT   leave the file alone if it would shrink less than this
                      (default $MIN_SAVING)
 
@@ -133,6 +157,8 @@ Measuring:
   --block-seconds N  target block length (default $BLOCK_SECONDS)
   --measure-every N  score one frame in N (default $MEASURE_EVERY; 1 is exact
                      and ~1.5x slower)
+  --no-sample        skip the samples: analyse every block, whatever they
+                     would say (also of a file they made a run skip)
 
 Encoder:
   --x265             encode with x265 on the CPU instead of NVENC on the
@@ -191,10 +217,11 @@ ORIG_ARGS=("$@")
 ROOTS=()
 while [ $# -gt 0 ]; do
     case "$1" in
-        --max-loss|--max-low-loss|--cambi-max|--min-saving|--block-seconds|--measure-every|--crf|--kbps|--preset)
+        --max-loss|--max-low-loss|--rescue-loss|--cambi-max|--min-saving|--block-seconds|--measure-every|--crf|--kbps|--preset)
             [ $# -ge 2 ] || die "$1 needs a value"
             case "$1" in
                 --max-loss) MAX_LOSS=$2 ;; --max-low-loss) MAX_LOW_LOSS=$2 ;;
+                --rescue-loss) RESCUE_LOSS=$2 ;;
                 --cambi-max) CAMBI_MAX=$2 ;; --min-saving) MIN_SAVING=$2 ;;
                 --block-seconds) BLOCK_SECONDS=$2 ;; --measure-every) MEASURE_EVERY=$2 ;;
                 --crf) FIXED_Q=$2; MODE=crf ;; --kbps) KBPS=$2; MODE=kbps ;;
@@ -202,6 +229,7 @@ while [ $# -gt 0 ]; do
             esac
             shift ;;
         --x265) ENCODER=x265 ;;
+        --no-sample) SAMPLE=no ;;
         --hdr) HDR=yes ;;
         --drop-dynamic) DROP_DYNAMIC=yes ;;
         --night) NIGHT=yes ;;
@@ -216,7 +244,7 @@ while [ $# -gt 0 ]; do
 done
 [ ${#ROOTS[@]} -gt 0 ] || ROOTS=(.)
 [ -z "$FIXED_Q" ] || [ -z "$KBPS" ] || die "--crf and --kbps cannot go together"
-for v in "$MAX_LOSS" "$MAX_LOW_LOSS" "$CAMBI_MAX" "$MIN_SAVING"; do is_num "$v" || die "not a number: $v"; done
+for v in "$MAX_LOSS" "$MAX_LOW_LOSS" "$RESCUE_LOSS" "$CAMBI_MAX" "$MIN_SAVING"; do is_num "$v" || die "not a number: $v"; done
 [[ $BLOCK_SECONDS =~ ^[1-9][0-9]*$ ]] || die "--block-seconds wants a whole number"
 [[ $MEASURE_EVERY =~ ^[1-9][0-9]*$ ]] || die "--measure-every wants a whole number"
 [ -z "$FIXED_Q" ] || [[ $FIXED_Q =~ ^[0-9]+$ && $FIXED_Q -le 51 ]] || die "--crf wants 0-51"
@@ -381,7 +409,7 @@ set_encoder() {
     fi
     # Everything that changes the result; earlier block work is reused only
     # if it was made with the same.
-    SETTINGS="v$TAG_VERSION $CE_ENC_CODEC ${CE_ENC_OPTS[*]} loss=$MAX_LOSS stretch=$MAX_LOW_LOSS cambi=$CAMBI_MAX+$CAMBI_MARGIN every=$MEASURE_EVERY block=$BLOCK_SECONDS q=$Q_MIN-$Q_MAX search=secant scdet=$CE_SCDET_THRESHOLD$hdr"
+    SETTINGS="v$TAG_VERSION $CE_ENC_CODEC ${CE_ENC_OPTS[*]} loss=$MAX_LOSS stretch=$MAX_LOW_LOSS cambi=$CAMBI_MAX+$CAMBI_MARGIN every=$MEASURE_EVERY block=$BLOCK_SECONDS q=$Q_MIN-$Q_MAX rescue=$RESCUE_LOSS,$RESCUE_LOW_LOSS,$RESCUE_PCT% search=secant scdet=$CE_SCDET_THRESHOLD$hdr"
 }
 set_encoder sdr
 
@@ -443,6 +471,7 @@ saving_msg() { echo "the video would come to $(human "$1"), under $MIN_SAVING% l
 verdict_reason() {
     case $1 in
         limits) echo "fails the limits even at the lowest $CE_QNAME" ;;
+        sample) echo "far from --min-saving, by its samples (--no-sample tries anyway)" ;;
         *) echo "saves less than --min-saving" ;;
     esac
 }
@@ -450,8 +479,9 @@ verdict_reason() {
 # verdict KIND DATA MSG: the analysis leaves the file alone. The verdict is
 # the same on every run with these settings, so it is kept in the work folder
 # (only the key and the verdict, a few bytes): a rerun skips the file at once
-# instead of analysing it again. KIND is limits or saving (DATA: the video's
-# bytes, checked again, since MIN_SAVING is not in the settings).
+# instead of analysing it again. KIND is limits, saving (DATA: the video's
+# bytes) or sample (DATA: its estimated b/s); the last two are checked again,
+# since MIN_SAVING is not in the settings.
 verdict() {
     log "  skip: $3"
     SKIP_REASON=$(verdict_reason "$1")
@@ -460,28 +490,84 @@ verdict() {
     CE_DIR=""
 }
 
+# sample_hopeless BPS VBPS: an estimate of BPS is over what MIN_SAVING allows
+# of VBPS by more than SAMPLE_MARGIN percent.
+sample_hopeless() {
+    awk -v e="$1" -v b="$2" -v m="$MIN_SAVING" -v g="$SAMPLE_MARGIN" \
+        'BEGIN { exit !(e > b * (1 - m / 100) * (1 + g / 100)) }'
+}
+mbps() { awk -v b="$1" 'BEGIN { printf "%.1f", b / 1e6 }'; }
+sample_msg() { echo "by its samples the video would come to ~$(mbps "$1") Mb/s, and saving $MIN_SAVING% takes $(mbps "$(calc "$2 * (1 - $MIN_SAVING / 100)")"); the original stays"; }
+
+# sample_film SRC VBPS DURATION: tries the samples and logs what they say.
+# Returns 3 when the file is to be left alone (verdict given), else 0: also
+# when they cannot be taken, for the blocks decide anyway.
+sample_film() {
+    local n k q q2 fps tries="" est times x
+    [ "$SAMPLE" = yes ] && [ -n "$2" ] && [ -n "$3" ] || return 0
+    # Blocks done already: the film was let through before.
+    ! compgen -G "$CE_DIR/b*.done" >/dev/null || return 0
+    n=$(ce_sample_plan "$3")
+    [ "$n" -gt 0 ] || return 0
+    fps=$(ffprobe -v error -select_streams v:0 -show_entries stream=avg_frame_rate -of json -- "$1" |
+        jq -r '.streams[0].avg_frame_rate' | awk -F/ '$1 > 0 { printf "%.6f", $1 / ($2 > 0 ? $2 : 1) }')
+    [ -n "$fps" ] || return 0
+    log "  trying $n samples of $CE_SAMPLE_SECONDS s..."
+    for ((k = 0; k < n; k++)); do
+        ce_sample "$k" "$n" "$3" "$fps"
+        # Below the usual range first, then away from it on the side where
+        # the limits are crossed.
+        q=$((Q_START - 6))
+        ce_sample_try "$k" "$q" || { log "  the samples broke off; going on without them"; return 0; }
+        if [ "$(ce_result "s$k" "$q" 1)" = pass ]; then q2=$((q + 7)); else q2=$((q - 7)); fi
+        [ "$q2" -ge "$Q_MIN" ] || q2=$Q_MIN
+        ce_sample_try "$k" "$q2" || { log "  the samples broke off; going on without them"; return 0; }
+        for x in "$q" "$q2"; do
+            tries+="$k $x $(ce_result "s$k" "$x" 2) $(ce_result "s$k" "$x" 3) $(ce_result "s$k" "$x" 4) $(ce_result "s$k" "$x" 5) $(ce_result "s$k" "$x" 6) $CE_SECS"$'\n'
+        done
+    done
+    read -r est times < <(printf '%s' "$tries" | ce_sample_estimate "$Q_MIN" "$Q_MAX" "$(calc "int($2 * (1 - $MIN_SAVING / 100))")")
+    [[ $est =~ ^[0-9]+$ ]] || { log "  the samples gave no estimate; going on without them"; return 0; }
+    log "  by the samples: ~$(mbps "$est") Mb/s within the limits, now $(mbps "$2")"
+    sample_hopeless "$est" "$2" || return 0
+    # Past ~6 points the loss starts to be seen.
+    if [ "$times" != none ] && awk -v l="$MAX_LOSS" -v t="$times" 'BEGIN { exit !(l * t <= 6) }'; then
+        log "  limits that might save enough, by the samples: --max-loss $(calc "int($MAX_LOSS * $times * 10 + 0.999) / 10") --max-low-loss $(awk -v m="$MAX_LOW_LOSS" -v t="$times" 'BEGIN { x = m * t; if (x > 8) x = (m > 8 ? m : 8); print x }')"
+    else
+        log "  no limits under a visible loss (~6 points) would save enough, by the samples"
+    fi
+    verdict sample "$est" "$(sample_msg "$est" "$2")"
+    return 3
+}
+
 # analyse SRC VBPS DURATION: block by block, into TMP. Returns 0 with the
 # encode in TMP, 2 after a dry run's block list, 3 when the file is to be left
 # alone (said why), 1 on failure.
 analyse() {
-    local src=$1 vbps=$2 dur=$3 n i q prev=$Q_START total=0 qs="" t0 spent=0 spent_frames=0 frames eta
+    local src=$1 vbps=$2 dur=$3 n i q prev=$Q_START total=0 qs="" rescued="" n_rescued=0 max_rescued t0 spent=0 spent_frames=0 frames eta
     ce_open "$src" "$SETTINGS" || { log "  cannot make the work folder beside the file"; return 1; }
     if [ -s "$CE_DIR/verdict" ]; then
         local kind data
         read -r kind data <"$CE_DIR/verdict"
-        if [ "$kind" = limits ] || { [ "$kind" = saving ] && ! saving_ok "$data" "$vbps" "$dur"; }; then
+        if [ "$kind" = limits ] || { [ "$kind" = saving ] && ! saving_ok "$data" "$vbps" "$dur"; } ||
+            { [ "$kind" = sample ] && [ "$SAMPLE" = yes ] && sample_hopeless "$data" "$vbps"; }; then
             local msg
-            msg=$(sed -n 2p -- "$CE_DIR/verdict")
-            [ "$kind" = limits ] || msg=$(saving_msg "$data")
+            case $kind in
+                limits) msg=$(sed -n 2p -- "$CE_DIR/verdict") ;;
+                saving) msg=$(saving_msg "$data") ;;
+                sample) msg=$(sample_msg "$data" "$vbps") ;;
+            esac
             log "  skip: $msg (found by an earlier run with these settings; remove $CE_DIR to analyse it again)"
             SKIP_REASON=$(verdict_reason "$kind")
             CE_DIR=""; return 3
         fi
-        # A lower --min-saving than when it was skipped: analyse it again.
+        # A lower --min-saving than when it was skipped, or --no-sample:
+        # analyse it again.
         ce_close
         ce_open "$src" "$SETTINGS" || { log "  cannot make the work folder beside the file"; return 1; }
     fi
     [ "$CE_RESUMED" = no ] || log "  resuming earlier work"
+    if [ "$DRY_RUN" = no ]; then sample_film "$src" "$vbps" "$dur" || return 3; fi
     log "  finding shot changes..."
     ce_scan || { log "  the scan failed"; return 1; }
     ce_plan "$BLOCK_SECONDS" || { log "  could not plan the blocks"; return 1; }
@@ -498,24 +584,41 @@ analyse() {
     dyn_prepare "$src" "$CE_DIR" "$(ce_frame_count)" || return 1
     log "  searching $CE_QNAME $Q_MIN-$Q_MAX ($ENC_TITLE): loss <= $MAX_LOSS, worst 2 s <= $MAX_LOW_LOSS, banding <= $CAMBI_MAX; 1 frame in $MEASURE_EVERY"
     frames=$(ce_frame_count)
+    max_rescued=$((n * RESCUE_PCT / 100))
+    [ "$max_rescued" -ge 1 ] || max_rescued=1
+    local rescue_low
+    # Never tighter than the limit the other blocks have.
+    rescue_low=$(awk -v r="$RESCUE_LOW_LOSS" -v l="$MAX_LOW_LOSS" 'BEGIN { print (r > l ? r : l) }')
+    awk -v r="$RESCUE_LOSS" -v l="$MAX_LOSS" 'BEGIN { exit !(r > l) }' || max_rescued=0
     for ((i = 0; i < n; i++)); do
         ce_block "$i"
         q=$(ce_chosen "$i") eta=""
-        if [ -z "$q" ]; then
+        if [ -z "$q" ] || { [ "$q" = none ] && [ "$n_rescued" -lt "$max_rescued" ]; }; then
             log "    block $((i + 1))/$n: $(mmss "$CE_T0") +$(printf '%.0f' "$CE_SECS") s"
             t0=$(date +%s)
             ce_self "$i" || { log "  could not score the original"; return 1; }
-            ce_search "$i" "$prev" "$Q_MIN" "$Q_MAX" || { log "  the search broke off"; return 1; }
-            q=$(ce_chosen "$i")
+            if [ -z "$q" ]; then
+                ce_search "$i" "$prev" "$Q_MIN" "$Q_MAX" || { log "  the search broke off"; return 1; }
+                q=$(ce_chosen "$i")
+            fi
+            if [ "$q" = none ] && [ "$n_rescued" -lt "$max_rescued" ]; then
+                log "      fails even at $CE_QNAME $Q_MIN; rescue $((n_rescued + 1)) of at most $max_rescued, with loss <= $RESCUE_LOSS, worst 2 s <= $rescue_low"
+                ce_rescue "$i" "$RESCUE_LOSS" "$rescue_low" "$Q_MIN" "$Q_MAX" || { log "  the search broke off"; return 1; }
+                q=$(ce_chosen "$i")
+            fi
             # Time left: the frames still to search at this run's pace so
             # far (blocks resumed from an earlier run took no time here).
             spent=$((spent + $(date +%s) - t0)) spent_frames=$((spent_frames + CE_LEN))
             eta=$(eta_text "$spent" "$spent_frames" "$((frames - CE_START - CE_LEN))")
         fi
         if [ "$q" = none ]; then
-            verdict limits - "block $((i + 1)) fails the limits even at $CE_QNAME $Q_MIN; the original stays"
+            local why=""
+            if ce_rescued "$i"; then why=", and the looser ones of a rescue"
+            elif [ "$n_rescued" -gt 0 ]; then why=", after $n_rescued rescued (the most for $n blocks)"; fi
+            verdict limits - "block $((i + 1)) fails the limits even at $CE_QNAME $Q_MIN$why; the original stays"
             return 3
         fi
+        if ce_rescued "$i"; then n_rescued=$((n_rescued + 1)); rescued+="${rescued:+ }$((i + 1))"; fi
         local bytes
         bytes=$(ce_result "$i" "$q" 6)
         log "    block $((i + 1))/$n -> $CE_QNAME $q, $(awk -v b="$bytes" -v s="$CE_SECS" 'BEGIN { printf "%.1f", b * 8 / s / 1e6 }') Mb/s${eta:+; $eta}"
@@ -533,7 +636,7 @@ analyse() {
         'BEGIN { v = (b == "" ? 0 : b * d / 8); j = t + s - v; n = j + m + (k ? j + t : 0); printf "%.0f", (n < 0 ? 0 : n) }')
     space_ok "$need" "$(dirname -- "$TMP")" "the join" || return 1
     log "  joining $n blocks: video $(human "$total"), ~$(calc "int($total * 8 / $dur / 100000) / 10") Mb/s"
-    TAG="v$TAG_VERSION; $ENC_TITLE; $CE_QNAME per block: $qs; limits loss<=$MAX_LOSS 2s<=$MAX_LOW_LOSS banding<=$CAMBI_MAX; 1/$MEASURE_EVERY frames; $(date +%F)"
+    TAG="v$TAG_VERSION; $ENC_TITLE; $CE_QNAME per block: $qs; limits loss<=$MAX_LOSS 2s<=$MAX_LOW_LOSS banding<=$CAMBI_MAX;${rescued:+ rescued blocks $rescued (loss<=$RESCUE_LOSS 2s<=$rescue_low);} 1/$MEASURE_EVERY frames; $(date +%F)"
     CURRENT_TMP=$TMP
     ce_join "$TMP" "$TAG" || { rm -f -- "$TMP"; CURRENT_TMP=""; log "  joining failed"; return 1; }
     EXPECT_FRAMES=$(ce_frame_count)

@@ -20,7 +20,8 @@ export MKV_SHRINK_INHIBITED=1
 . "$HERE/../hdr.sh"
 
 # The CQ list the current code chooses for sdr.mkv with --block-seconds 5.
-SDR_BASELINE_QS="26 25 27"
+# It depends on the GPU: recorded on an RTX 5070 Ti (a GTX 1650 Ti: 26 25 27).
+SDR_BASELINE_QS="27 26 29"
 
 # fixture NAME...: copies the cached fixtures into the work folder W.
 fixture() {
@@ -55,7 +56,7 @@ t_sdr_baseline() {
     echo "    CQ per block: $qs"
     assert_eq "$SDR_BASELINE_QS" "$qs" "SDR CQs unchanged"
     assert_contains "$LOG" "        next CQ " "sdr: the search logs where it aims"
-    assert_contains "$LOG" "block 1/3 -> CQ 26," "sdr: block 1 logged"
+    assert_contains "$LOG" "block 1/3 -> CQ 27," "sdr: block 1 logged"
     assert_contains "$(grep 'block 1/3 ->' "$W/log")" "left for this file's blocks" "sdr: time left after block 1"
     assert_fail "sdr: no time left after the last block" grep -q "block 3/3 ->.*left for" "$W/log"
 }
@@ -293,6 +294,7 @@ t_verdict_limits() {
     shrink --block-seconds 5 --max-loss 0.0001 "$W/sdr.mkv"
     assert_eq 0 "$RC" "limits verdict: exit 0"
     assert_contains "$LOG" "fails the limits even at CQ 4" "limits verdict: skipped at the floor"
+    assert_contains "$LOG" "after 1 rescued (the most for 3 blocks)" "limits verdict: one block rescued, not the next"
     assert_ok "limits verdict: only key and verdict kept" only_verdict "$W/.sdr.chunks"
     shrink --block-seconds 5 --max-loss 0.0001 "$W/sdr.mkv"
     assert_contains "$LOG" "found by an earlier run" "limits verdict: rerun uses it"
@@ -303,14 +305,72 @@ t_verdict_limits() {
     assert_eq "$SDR_BASELINE_QS" "$(qs_of "$W/sdr.mkv")" "limits verdict: same CQs"
 }
 
+# One block that fails even at CQ 4 gets the looser limits instead of costing
+# the film; the tag says so. An interrupted rescue is taken up again.
+t_rescue() {
+    fixture sdr
+    MKV_SHRINK_DURATION_TOLERANCE=-1 shrink --block-seconds 20 --max-loss 0.0001 "$W/sdr.mkv"
+    assert_contains "$LOG" "fails even at CQ 4; rescue 1 of at most 1, with loss <= 3, worst 2 s <= 6" "rescue: said so"
+    assert_contains "$LOG" "the block work is kept" "rescue: joined, work kept"
+    local q
+    q=$(cat "$W/.sdr.chunks/b0.done")
+    assert_ok "rescue: a setting above CQ 4 ($q)" test "$q" -gt 4
+    # As if stopped between the two searches.
+    echo none >"$W/.sdr.chunks/b0.done"; rm -f -- "$W"/.sdr.chunks/b0.q*.mkc
+    shrink --block-seconds 20 --max-loss 0.0001 "$W/sdr.mkv"
+    assert_eq 0 "$RC" "rescue: resumed, exit 0"
+    assert_contains "$(tag_of "$W/sdr.mkv")" "rescued blocks 1 (loss<=3 2s<=6)" "rescue: tag names the block"
+    assert_eq "$q" "$(qs_of "$W/sdr.mkv")" "rescue: same CQ when resumed"
+    cp -- "$CACHE/sdr.mkv" "$W/sdr.mkv"
+    shrink --block-seconds 20 --max-loss 0.0001 --rescue-loss 0 "$W/sdr.mkv"
+    assert_contains "$LOG" "block 1 fails the limits even at CQ 4; the original stays" "rescue: off with --rescue-loss 0"
+}
+
+t_sample_estimate() {
+    sp() { (CE_SAMPLE_SECONDS=10; . "$HERE/../chunk-encode.sh"; ce_sample_plan "$1"); }
+    assert_eq "9 3 0" "$(sp 6000) $(sp 300) $(sp 299)" "samples: 9 in a film, 3 in 5 min, none under that"
+    # Loss x2 every 7 CQ, bytes halved: at CQ 14 loss 1.5 (the limit), 10 Mb/s.
+    se() { printf '%s\n' '0 14 1.5 1 0 4 12500000 10' '0 7 0.75 1 0 4 25000000 10' |
+        (CE_MAX_LOSS=1.5 CE_MAX_STRETCH_LOSS=5; . "$HERE/../chunk-encode.sh"; ce_sample_estimate 4 32 "$1"); }
+    assert_eq "10000000 1.00" "$(se 10000000)" "samples: the bitrate where the limit is crossed"
+    assert_eq "10000000 2.00" "$(se 5000000)" "samples: how much looser limits reach the target"
+    assert_eq "10000000 none" "$(se 100000)" "samples: no limits reach the target"
+}
+
+# Samples far from the saving asked for: skipped before the shot scan, and the
+# rerun too; --no-sample and a lower --min-saving analyse the file.
+t_sample_skip() {
+    fixture sdr
+    mkvpropedit --quiet --add-track-statistics-tags "$W/sdr.mkv"
+    export CE_SAMPLE_SECONDS=0.5
+    shrink --block-seconds 5 --min-saving 99 "$W/sdr.mkv"
+    assert_eq 0 "$RC" "sample skip: exit 0"
+    assert_contains "$LOG" "trying 4 samples" "sample skip: samples tried"
+    assert_contains "$LOG" "skip: by its samples the video would come to" "sample skip: skipped"
+    assert_fail "sample skip: no shot scan" grep -q "finding shot changes" "$W/log"
+    assert_ok "sample skip: only key and verdict kept" only_verdict "$W/.sdr.chunks"
+    shrink --block-seconds 5 --min-saving 99 "$W/sdr.mkv"
+    assert_contains "$LOG" "found by an earlier run" "sample skip: rerun uses it"
+    shrink --block-seconds 5 --min-saving 99 --no-sample "$W/sdr.mkv"
+    assert_contains "$LOG" "block 3/3 ->" "sample skip: --no-sample analyses every block"
+    rm -rf -- "$W/.sdr.chunks"
+    shrink --block-seconds 5 --min-saving 99 "$W/sdr.mkv"
+    shrink --block-seconds 5 "$W/sdr.mkv"
+    unset CE_SAMPLE_SECONDS
+    assert_eq 0 "$RC" "sample skip: lower bar exit 0"
+    assert_contains "$LOG" "by the samples: ~" "sample skip: lower bar samples again"
+    assert_contains "$LOG" "encoded 1" "sample skip: lower bar encodes it"
+    assert_eq "$SDR_BASELINE_QS" "$(qs_of "$W/sdr.mkv")" "sample skip: samples do not change the CQs"
+}
+
 # A block that fails at CQ 10 but passes below it is kept, not the file
-# skipped. One 20 s block; loss <= 0.0012 fails at CQ 10 (0.0017) and passes
-# at CQ 8 and 9 (0.0008, 0.0007), measured on the GTX 1650 Ti. At CQ 9 the
+# skipped. One 20 s block; loss <= 0.0002 fails at CQ 10 (0.00026) and passes
+# at CQ 8 and 9 (0.00015, 0.00012), measured on an RTX 5070 Ti. At CQ 9 the
 # 360p clip comes out bigger than itself, so the run ends at the size check:
 # what is tested is the choice, logged before the join.
 t_below_cq10() {
     fixture sdr
-    shrink --block-seconds 20 --max-loss 0.0012 "$W/sdr.mkv"
+    shrink --block-seconds 20 --max-loss 0.0002 "$W/sdr.mkv"
     assert_contains "$LOG" "CQ 10: VMAF loss" "below CQ 10: CQ 10 tried"
     assert_contains "$LOG" "block 1/1 -> CQ 9," "below CQ 10: CQ 9 chosen"
     assert_contains "$LOG" "joining 1 blocks" "below CQ 10: the block is joined"

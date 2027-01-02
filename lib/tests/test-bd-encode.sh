@@ -35,6 +35,20 @@ assert_eq 1 "$?" "no answer: stops"
 assert_contains "$(cat "$W/log")" "--preset picks one" "no answer: says how to skip the question"
 ask --estimate >"$W/out" 2>"$W/log" </dev/null
 assert_eq 0 "$?" "estimate: shows the times without asking"
+assert_fail "estimate: no samples of so short a film" grep -q "VMAF points" "$W/log"
+# The samples, at a size this film could have (1 Mb/s, then a tenth): a disc
+# filled with 20 seconds is more than NVENC takes. The timing is stood in for.
+quality_at() {
+    ( export CE_SAMPLE_SECONDS=0.5
+      . "$ENCODE"; set +e
+      VIDEO=$src DURATION=20 FRAMES=480 VHEIGHT=360 VIDEO_BUDGET=$1 WORK=$(mktemp -d -p "$W") BURN_SECONDS=0
+      projected_seconds() { echo 60; }
+      show_options ) 2>&1
+}
+quality_at 2500000 >"$W/log" & quality_at 250000 >"$W/log2"; wait
+assert_contains "$(cat "$W/log")" "by 4 samples, the worst 2 s of a scene lose ~" "samples: the quality to expect, shown with the times"
+lost() { sed -n 's/.*, ~\([0-9.]*\) in the hardest.*/\1/p' "$1"; }
+assert_ok "samples: a smaller disc loses more ($(lost "$W/log"), $(lost "$W/log2"))" awk -v a="$(lost "$W/log")" -v b="$(lost "$W/log2")" 'BEGIN { exit !(a != "" && b > a) }'
 assert_ok "estimate: nothing encoded" test ! -e "$W/Videos/temp/film.bd.mkv"
 
 before=$(holds)

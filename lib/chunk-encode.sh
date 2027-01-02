@@ -33,6 +33,10 @@ CE_SCDET_THRESHOLD=10
 # Seeking a hair before a frame's timestamp lands exactly on that frame.
 CE_EPS=0.010
 CE_STRETCH_SECONDS=2
+# Samples (ce_sample_plan): at most this many, this long, and never more than a
+# tenth of the video. The tests shorten them.
+CE_SAMPLES=9
+: "${CE_SAMPLE_SECONDS:=10}"
 [ -n "${CE_JOIN_ARGS+x}" ] || CE_JOIN_ARGS=()
 : "${CE_SCORE_PREP:=format=yuv420p}" "${CE_CAMBI_EOTF:=}" "${CE_FFMPEG:=ffmpeg}"
 
@@ -237,10 +241,11 @@ ce_encode() {
 }
 
 # ce_try I Q: encodes block I at quality Q, scores it, and writes b<I>.q<Q>.res:
-# "pass|fail loss stretch cambi limit bytes". Reuses an earlier result.
+# "pass|fail loss stretch cambi limit bytes". Reuses an earlier result, whose
+# encode may be gone: whoever wants it calls ce_encode.
 ce_try() {
     local i=$1 q=$2 enc="$CE_DIR/b$1.q$2.mkc" res="$CE_DIR/b$1.q$2.res" js="$CE_DIR/b$1.q$2.json"
-    [ -s "$res" ] && [ -s "$enc" ] && return 0
+    [ -s "$res" ] && return 0
     ce_encode "$i" "$q" || return 1
     ce_score "$enc" "$js" || return 1
     local self="$CE_DIR/b$i.self.json" w
@@ -385,6 +390,8 @@ ce_search() {
         fi
     done
     CE_Q=$pass
+    # A try made before (ce_rescue) may have lost its encode.
+    [ -z "$pass" ] || ce_encode "$i" "$pass" || return 1
     # Only the chosen encode is kept (the results stay: the next block's
     # first step, and a resume, read them).
     local f
@@ -396,9 +403,96 @@ ce_search() {
     printf '%s\n' "${pass:-none}" >"$CE_DIR/b$i.done.tmp" && ce_commit "$CE_DIR/b$i.done.tmp" "$CE_DIR/b$i.done"
 }
 
+# ce_rescue I LOSS STRETCH MIN MAX: a second search for block I, which failed
+# even at MIN, with looser limits (CE_MAX_LOSS, CE_MAX_STRETCH_LOSS; banding
+# stays as it is). Its tries so far are judged again, not measured again. Sets
+# CE_Q like ce_search; the block is marked (ce_rescued) from the start, so an
+# interrupted rescue is taken up again.
+ce_rescue() {
+    local i=$1 min=$4 max=$5 f CE_MAX_LOSS=$2 CE_MAX_STRETCH_LOSS=$3
+    : >"$CE_DIR/b$i.rescued.tmp" && ce_commit "$CE_DIR/b$i.rescued.tmp" "$CE_DIR/b$i.rescued" || return 1
+    for f in "$CE_DIR/b$i".q*.res; do
+        [ -e "$f" ] || continue
+        awk -v ml="$CE_MAX_LOSS" -v ms="$CE_MAX_STRETCH_LOSS" \
+            '{ $1 = ($2 <= ml && $3 <= ms && $4 <= $5 ? "pass" : "fail"); print }' "$f" >"$f.tmp" &&
+            ce_commit "$f.tmp" "$f" || return 1
+    done
+    ce_search "$i" "$min" "$min" "$max"
+}
+
+# ce_rescued I: block I was searched with the looser limits.
+ce_rescued() { [ -e "$CE_DIR/b$1.rescued" ]; }
+
 # ce_chosen I: the quality chosen for block I ("" if not decided, "none" if
 # nothing passed).
 ce_chosen() { cat -- "$CE_DIR/b$1.done" 2>/dev/null; }
+
+# ---- Samples: short pieces spread over the video, encoded and scored like
+# blocks (named s0, s1...), to guess how the whole would go before hours are
+# spent on it. They need no shot scan.
+
+# ce_sample_plan DURATION: how many samples a video of DURATION seconds gets;
+# 0 when it is too short for at least 3.
+ce_sample_plan() {
+    awk -v d="$1" -v s="$CE_SAMPLE_SECONDS" -v m="$CE_SAMPLES" \
+        'BEGIN { n = int(d / (10 * s)); if (n > m) n = m; print (n < 3 ? 0 : n) }'
+}
+
+# ce_sample K N DURATION FPS: makes sample K (from 0) of N the current block,
+# as ce_block does: the middle of the K-th of N equal parts.
+ce_sample() {
+    CE_START="" CE_FPS=$4
+    CE_T0=$(awk -v k="$1" -v n="$2" -v d="$3" -v s="$CE_SAMPLE_SECONDS" 'BEGIN { printf "%.3f", d * (k + 0.5) / n - s / 2 }')
+    CE_LEN=$(awk -v f="$4" -v s="$CE_SAMPLE_SECONDS" 'BEGIN { l = int(f * s + 0.5); print (l < 1 ? 1 : l) }')
+    CE_SECS=$(awk -v l="$CE_LEN" -v f="$4" 'BEGIN { printf "%.3f", l / f }')
+    CE_IN=(-ss "$CE_T0" -i "$CE_SRC")
+}
+
+# ce_sample_try K Q: sample K (the current block) at quality Q; only the
+# numbers are kept (ce_result sK Q FIELD).
+ce_sample_try() {
+    ce_self "s$1" && ce_try "s$1" "$2" || return 1
+    rm -f -- "$CE_DIR/bs$1.q$2.mkc"
+}
+
+# ce_sample_estimate MIN MAX TARGET: reads the samples' tries, "K Q loss
+# stretch cambi limit bytes seconds" per line, two a sample. Prints "BPS TIMES":
+# the bitrate the video would come to with every sample at the highest quality
+# setting in MIN..MAX that keeps the limits, and how many times larger the
+# loss limits would have to be for it to come to TARGET b/s ("none" past 6).
+# The worst stretch's grows to 8 at most: more would be plain to see.
+# As the search does, log(distance from the limits) is taken as a straight line
+# in Q; so is log(bytes).
+ce_sample_estimate() {
+    awk -v min="$1" -v max="$2" -v target="$3" -v ml="$CE_MAX_LOSS" -v ms="$CE_MAX_STRETCH_LOSS" -v slope="$CE_SLOPE" '
+        function lg(r) { return log(r > 0.01 ? r : 0.01) }
+        function dist(j, x,    r, v, m) {
+            m = ms * x; if (m > 8) m = (ms > 8 ? ms : 8)
+            r = L[j] / (ml * x); v = S[j] / m; if (v > r) r = v
+            return lg(C[j] > r ? C[j] : r)
+        }
+        function bps(x,    k, a, b, sl, g, q, sb, bits, secs) {
+            for (k in first) {
+                a = first[k]; b = last[k]; sl = slope; sb = 0
+                if (a != b) {
+                    sl = (dist(b, x) - dist(a, x)) / (Q[b] - Q[a]); if (sl < 0.01) sl = slope
+                    sb = (B[b] - B[a]) / (Q[b] - Q[a]); if (sb > 0) sb = 0
+                }
+                g = Q[a] - dist(a, x) / sl
+                q = int(g); if (q > g) q--
+                if (q < min) q = min; if (q > max) q = max
+                bits += 8 * exp(B[a] + sb * (q - Q[a])); secs += T[a]
+            }
+            return bits / secs
+        }
+        { Q[NR] = $2; L[NR] = $3; S[NR] = $4; C[NR] = $5 / $6; B[NR] = log($7); T[NR] = $8
+          if (!($1 in first)) first[$1] = NR; last[$1] = NR }
+        END {
+            if (!NR) exit 1
+            for (x = 1; x <= 6.001; x += 0.05) if (bps(x) <= target) break
+            printf "%.0f %s\n", bps(1), (x <= 6.001 ? sprintf("%.2f", x) : "none")
+        }'
+}
 
 # ce_covers SRC DIR: the cover pictures of SRC (image attachments, which
 # ffmpeg reads as cover-picture video streams and, copied, would write back as

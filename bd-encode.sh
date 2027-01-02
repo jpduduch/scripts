@@ -20,7 +20,8 @@
 #      and the size of the audio/subtitles, which are copied as they are. How
 #      much fits, zip headers included, is bd-split.sh's answer (--payload).
 #   4. Each encoder is timed on a short clip of the film and the user picks one
-#      (or --preset), least destructive first: x265 slow, NVENC by blocks,
+#      (or --preset), with the picture NVENC by blocks would give at this size,
+#      guessed from short samples of the film. Least destructive first: x265 slow, NVENC by blocks,
 #      plain NVENC (the GPU); without a working NVENC, x265 slow or medium.
 #      NVENC by blocks cuts the film at shot changes into ~1-minute blocks,
 #      measures each one (VMAF against the original) at a few quality levels,
@@ -109,7 +110,8 @@ disc is needed and nothing is burned. Audio and subtitles are copied as they
 are. Each encoder is timed on a short clip, and you pick one from how long it
 would take, from the best picture to the fastest: x265 slow, NVENC by blocks
 (each ~1-minute block measured against the original, so the hardest scenes
-keep the bits they need), plain NVENC.
+keep the bits they need), plain NVENC. Short samples of the film tell, before
+you pick, how much picture NVENC by blocks would lose at this size.
 
 NVENC by blocks keeps its work in ~/Videos/temp/.NAME.chunks/, so an
 interrupted run picks up at the block it was on.
@@ -354,15 +356,50 @@ blocks_fit() {
 
 blocks_pred() { awk -v i="$2" -v q="$3" '$1 == i && $2 == q { print $3; exit }' "$1"; }
 
-# Encodes VIDEO into OUTPUT with NVENC by blocks, filling VIDEO_BUDGET bytes.
-encode_blocks() {
-    local output=$1 part="$1.part.mkv" n i q k total size new best bs s grid model key codec
+# Loads lib/chunk-encode.sh, set up for the blocks.
+blocks_setup() {
     # shellcheck source=lib/chunk-encode.sh
     source "$SCRIPT_DIR/lib/chunk-encode.sh"
     CE_ENC_CODEC=hevc_nvenc CE_ENC_OPTS=("${BLOCK_NVENC_OPTS[@]}") CE_QNAME=CQ
     CE_MEASURE_EVERY=$MEASURE_EVERY THREADS=$(nproc)
     # The pass/fail limits are mkv-shrink's business; here only the numbers count.
     CE_MAX_LOSS=100 CE_MAX_STRETCH_LOSS=100 CE_CAMBI_MAX=100 CE_CAMBI_MARGIN=0
+}
+
+# sample_quality: what NVENC by blocks would lose at this size, guessed from
+# short samples of the film: they are measured at the ends of the grid and
+# fitted to their share of the budget, as encode_blocks does with the blocks.
+# Prints "SAMPLES MEDIAN HIGHEST" (worst-2-second loss); fails when the film is
+# too short or cannot be measured. Run it in a subshell: it sets CE_*.
+sample_quality() {
+    local n k q fps grid="$WORK/samples/grid" budget secs=0
+    local -a fit
+    blocks_setup
+    n=$(ce_sample_plan "$DURATION")
+    (( n > 0 )) || return 1
+    fps=$(awk -v f="$FRAMES" -v d="$DURATION" 'BEGIN { printf "%.6f", f / d }')
+    CE_SRC=$VIDEO CE_DIR="$WORK/samples"
+    mkdir -p -- "$CE_DIR" && : > "$grid" || return 1
+    for ((k = 0; k < n; k++)); do
+        ce_sample "$k" "$n" "$DURATION" "$fps"
+        for q in "${BLOCK_GRID[0]}" "${BLOCK_GRID[-1]}"; do
+            ce_sample_try "$k" "$q" || return 1
+            printf '%d %d %s %s\n' "$k" "$q" "$(ce_result "s$k" "$q" 3)" "$(ce_result "s$k" "$q" 6)" >> "$grid"
+        done
+        secs=$(awk -v a="$secs" -v b="$CE_SECS" 'BEGIN { print a + b }')
+    done
+    budget=$(awk -v b="$VIDEO_BUDGET" -v s="$secs" -v d="$DURATION" 'BEGIN { printf "%.0f", b * s / d }')
+    blocks_model "$grid" > "$CE_DIR/model"
+    mapfile -t fit < <(blocks_fit "$CE_DIR/model" "$budget")
+    (( ${#fit[@]} == n )) || return 1
+    for ((k = 0; k < n; k++)); do blocks_pred "$CE_DIR/model" "$k" "${fit[k]}"; done | sort -n |
+        awk '{ v[NR] = $1 } END { printf "%d %.1f %.1f\n", NR, v[int((NR + 1) / 2)], v[NR] }'
+}
+
+# Encodes VIDEO into OUTPUT with NVENC by blocks, filling VIDEO_BUDGET bytes.
+encode_blocks() {
+    local output=$1 part="$1.part.mkv" n i q k total size new best bs s grid model key codec
+    blocks_setup
     CE_JOIN_ARGS=()
     i=0
     while IFS= read -r codec; do
@@ -545,7 +582,7 @@ projected_seconds() {
 # Times every option and shows how long each would take, least destructive
 # first. Sets OPTIONS to those that work.
 show_options() {
-    local option secs i t0 when title burn_note=''
+    local option secs i t0 when title burn_note='' quality='' got mid top
     local -a times=() offered=()
     OPTIONS=("${AUTO_OPTIONS[@]}")
     if ! nvenc_works; then
@@ -568,6 +605,16 @@ show_options() {
             secs=''
         fi
         offered+=("$option") times+=("$secs")
+        # The picture to expect, for the choice below.
+        if [[ $option == blocks ]]; then
+            log "  trying samples of the film at this size..."
+            if quality=$(sample_quality); then
+                read -r got mid top <<< "$quality"
+                quality="by $got samples, the worst 2 s of a scene lose ~$mid VMAF points, ~$top in the hardest (from ~6 it starts to show)"
+            else
+                quality=''
+            fi
+        fi
     done
     (( ${#offered[@]} > 0 )) || die "No encoder works on this video."
     OPTIONS=("${offered[@]}")
@@ -581,6 +628,7 @@ show_options() {
         else
             echo "  $((i + 1))) $title: too slow to time (over ${PROBE_MAX_SECONDS}s for a ${PROBE_CLIP_SECONDS}s clip)" >&2
         fi
+        [[ ${OPTIONS[i]} != blocks || -z $quality ]] || echo "     $quality" >&2
     done
 }
 

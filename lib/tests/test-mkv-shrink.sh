@@ -331,10 +331,62 @@ t_sample_estimate() {
     assert_eq "9 3 0" "$(sp 6000) $(sp 300) $(sp 299)" "samples: 9 in a film, 3 in 5 min, none under that"
     # Loss x2 every 7 CQ, bytes halved: at CQ 14 loss 1.5 (the limit), 10 Mb/s.
     se() { printf '%s\n' '0 14 1.5 1 0 4 12500000 10' '0 7 0.75 1 0 4 25000000 10' |
-        (CE_MAX_LOSS=1.5 CE_MAX_STRETCH_LOSS=5; . "$HERE/../chunk-encode.sh"; ce_sample_estimate 4 32 "$1"); }
-    assert_eq "10000000 1.00" "$(se 10000000)" "samples: the bitrate where the limit is crossed"
-    assert_eq "10000000 2.00" "$(se 5000000)" "samples: how much looser limits reach the target"
-    assert_eq "10000000 none" "$(se 100000)" "samples: no limits reach the target"
+        (CE_MAX_LOSS=1.5 CE_MAX_STRETCH_LOSS=5; . "$HERE/../chunk-encode.sh"; ce_sample_estimate 4 32 "$1" 6); }
+    assert_eq "10000000 1.5 2500000" "$(se 10000000)" "samples: the bitrate where the limit is crossed"
+    assert_eq "10000000 3 2500000" "$(se 5000000)" "samples: how much looser limits reach the target"
+    assert_eq "10000000 none 2500000" "$(se 100000)" "samples: no limits reach the target"
+}
+
+# --flexible: limits raised only for a film that needs it, as far as it needs.
+loss_of() { tag_of "$1" | sed -n 's/.*limits loss<=\([0-9.]*\) .*/\1/p'; }
+t_flexible_unneeded() {
+    fixture sdr
+    mkvpropedit --quiet --add-track-statistics-tags "$W/sdr.mkv"
+    shrink --block-seconds 5 --flexible "$W/sdr.mkv"
+    assert_eq 0 "$RC" "flexible unneeded: exit 0"
+    assert_eq 1.5 "$(loss_of "$W/sdr.mkv")" "flexible unneeded: the limits stay"
+    assert_eq "$SDR_BASELINE_QS" "$(qs_of "$W/sdr.mkv")" "flexible unneeded: same CQs"
+}
+t_flexible() {
+    fixture sdr
+    mkvpropedit --quiet --add-track-statistics-tags "$W/sdr.mkv"
+    cp -- "$W/sdr.mkv" "$W/src.mkv"
+    shrink --block-seconds 5 --max-loss 0.1 --min-saving 70 "$W/sdr.mkv"
+    assert_contains "$LOG" "skip: the video would come to" "flexible: without it the file is skipped"
+    # Stopped at the last check, its work kept: the rerun finds the same limits.
+    MKV_SHRINK_DURATION_TOLERANCE=-1 shrink --block-seconds 5 --max-loss 0.1 --min-saving 70 --flexible "$W/sdr.mkv"
+    assert_contains "$LOG" "the blocks come out too big to save 70%; limits raised" "flexible: raised by the blocks"
+    cp -- "$W/log" "$W/log1"
+    shrink --block-seconds 5 --max-loss 0.1 --min-saving 70 --flexible "$W/sdr.mkv"
+    assert_eq 0 "$RC" "flexible: resumed, exit 0"
+    assert_contains "$LOG" "--flexible had set the limits" "flexible: the resume keeps the limits"
+    assert_fail "flexible: the resume measures nothing" grep -q "VMAF loss" "$W/log"
+    assert_contains "$(tag_of "$W/sdr.mkv")" "(flexible, from 0.1 and 5)" "flexible: the tag tells"
+    # The first guess from so strict a limit is far too loose; 30 % of 2 Mb/s is ~0.64.
+    assert_contains "$(cat "$W/log1")" "limits lowered to" "flexible: lowered again when more than needed"
+    assert_ok "flexible: no looser than needed ($(loss_of "$W/sdr.mkv"))" awk -v l="$(loss_of "$W/sdr.mkv")" 'BEGIN { exit !(l > 0.1 && l < 2) }'
+    shrink --block-seconds 5 --max-loss 0.1 --min-saving 99 --flexible "$W/src.mkv"
+    assert_contains "$LOG" "even losing 5.8 points, under 99% less" "flexible: skipped at the last limit"
+    shrink --block-seconds 5 --max-loss 0.1 --min-saving 99 --flexible "$W/src.mkv"
+    assert_contains "$LOG" "found by an earlier run" "flexible: rerun uses the verdict"
+}
+t_flexible_samples() {
+    fixture sdr
+    mkvpropedit --quiet --add-track-statistics-tags "$W/sdr.mkv"
+    CE_SAMPLE_SECONDS=0.5 shrink --block-seconds 5 --max-loss 0.1 --min-saving 50 --flexible "$W/sdr.mkv"
+    assert_eq 0 "$RC" "flexible samples: exit 0"
+    assert_contains "$LOG" "too big by the samples to save 50%; limits raised" "flexible samples: raised before the search"
+    assert_contains "$LOG" "encoded 1" "flexible samples: encoded"
+}
+# A block that nothing passes, and no rescue left: raised too.
+t_flexible_block() {
+    fixture sdr
+    # (Without a bitrate the saving is never checked.)
+    mkvpropedit --quiet --add-track-statistics-tags "$W/sdr.mkv"
+    shrink --block-seconds 5 --max-loss 0.0001 --rescue-loss 0 --flexible "$W/sdr.mkv"
+    assert_eq 0 "$RC" "flexible block: exit 0"
+    assert_contains "$LOG" "fails the limits even at CQ 4; limits raised" "flexible block: raised for it"
+    assert_contains "$LOG" "encoded 1" "flexible block: encoded"
 }
 
 # Samples far from the saving asked for: skipped before the shot scan, and the

@@ -49,6 +49,12 @@
 #      its worst 2 seconds; banding as before), so that one hard minute does not
 #      cost the whole film. At most 1 block in 20 (and always one): with more,
 #      the film is hard, not the block. The tag names the blocks.
+#      With --flexible, a film that would not save enough within the limits
+#      gets looser ones, for all its blocks: as little looser as it takes, and
+#      never more than 5.8 points on average, just under what starts to show.
+#      The samples tell how much; if the blocks then come out too big all the
+#      same, or much smaller than asked, they say it better, and are searched
+#      again from what was measured.
 #   5. Left alone: a film with a block that cannot be rescued, or a total that
 #      saves less than --min-saving percent.
 # --crf N or --kbps N skip all that and encode the whole file at one setting.
@@ -93,6 +99,10 @@ RESCUE_PCT=5
 # percent over the most --min-saving allows.
 SAMPLE=yes
 SAMPLE_MARGIN=25
+# --flexible: how far --max-loss may be raised for a film that needs it.
+FLEXIBLE=no
+FLEX_MAX_LOSS=5.8
+FLEX_SLACK=8           # percent smaller than needed that is let be
 
 MODE=analysis          # analysis | crf | kbps
 FIXED_Q=""
@@ -150,6 +160,10 @@ Quality limits:
                      average and $RESCUE_LOW_LOSS in its worst 2 s instead, for at most
                      $RESCUE_PCT% of the blocks (at least one); the tag names them
                      (default $RESCUE_LOSS; 0, or no more than --max-loss: never)
+  --flexible         raise --max-loss for a film that would not save
+                     --min-saving otherwise, by as little as it takes and to
+                     $FLEX_MAX_LOSS at most (--max-low-loss with it, to 8 at most); a film
+                     that does not need it keeps the limits. The tag tells
   --min-saving PCT   leave the file alone if it would shrink less than this
                      (default $MIN_SAVING)
 
@@ -230,6 +244,7 @@ while [ $# -gt 0 ]; do
             shift ;;
         --x265) ENCODER=x265 ;;
         --no-sample) SAMPLE=no ;;
+        --flexible) FLEXIBLE=yes ;;
         --hdr) HDR=yes ;;
         --drop-dynamic) DROP_DYNAMIC=yes ;;
         --night) NIGHT=yes ;;
@@ -245,6 +260,8 @@ done
 [ ${#ROOTS[@]} -gt 0 ] || ROOTS=(.)
 [ -z "$FIXED_Q" ] || [ -z "$KBPS" ] || die "--crf and --kbps cannot go together"
 for v in "$MAX_LOSS" "$MAX_LOW_LOSS" "$RESCUE_LOSS" "$CAMBI_MAX" "$MIN_SAVING"; do is_num "$v" || die "not a number: $v"; done
+# Limits at least as loose already: nothing to raise.
+[ "$FLEXIBLE" = no ] || awk -v l="$MAX_LOSS" -v f="$FLEX_MAX_LOSS" 'BEGIN { exit !(l > 0 && l < f) }' || FLEXIBLE=no
 [[ $BLOCK_SECONDS =~ ^[1-9][0-9]*$ ]] || die "--block-seconds wants a whole number"
 [[ $MEASURE_EVERY =~ ^[1-9][0-9]*$ ]] || die "--measure-every wants a whole number"
 [ -z "$FIXED_Q" ] || [[ $FIXED_Q =~ ^[0-9]+$ && $FIXED_Q -le 51 ]] || die "--crf wants 0-51"
@@ -410,6 +427,8 @@ set_encoder() {
     # Everything that changes the result; earlier block work is reused only
     # if it was made with the same.
     SETTINGS="v$TAG_VERSION $CE_ENC_CODEC ${CE_ENC_OPTS[*]} loss=$MAX_LOSS stretch=$MAX_LOW_LOSS cambi=$CAMBI_MAX+$CAMBI_MARGIN every=$MEASURE_EVERY block=$BLOCK_SECONDS q=$Q_MIN-$Q_MAX rescue=$RESCUE_LOSS,$RESCUE_LOW_LOSS,$RESCUE_PCT% search=secant scdet=$CE_SCDET_THRESHOLD$hdr"
+    # How far the limits are raised depends on the saving asked for.
+    [ "$FLEXIBLE" = no ] || SETTINGS+=" flexible=$FLEX_MAX_LOSS saving=$MIN_SAVING"
 }
 set_encoder sdr
 
@@ -465,7 +484,9 @@ saving_ok() {
     [ -z "$2" ] || awk -v t="$1" -v b="$2" -v d="$3" -v m="$MIN_SAVING" \
         'BEGIN { exit !(t <= b * d / 8 * (1 - m / 100)) }'
 }
-saving_msg() { echo "the video would come to $(human "$1"), under $MIN_SAVING% less than now; the original stays"; }
+# What a verdict adds when the limits were raised as far as they go.
+flex_note() { [ "$FLEXIBLE" = no ] || echo " even losing $FLEX_MAX_LOSS points"; }
+saving_msg() { echo "the video would come to $(human "$1")$(flex_note), under $MIN_SAVING% less than now; the original stays"; }
 
 # verdict_reason KIND: the short reason for the end-of-run list.
 verdict_reason() {
@@ -490,23 +511,95 @@ verdict() {
     CE_DIR=""
 }
 
-# sample_hopeless BPS VBPS: an estimate of BPS is over what MIN_SAVING allows
-# of VBPS by more than SAMPLE_MARGIN percent.
+# set_limits LOSS: the loss limits for this file's blocks (LOSS, LOW_LOSS):
+# --max-loss and --max-low-loss, or looser with --flexible.
+set_limits() {
+    CE_MAX_LOSS=$MAX_LOSS CE_MAX_STRETCH_LOSS=$MAX_LOW_LOSS
+    LOW_LOSS=$(ce_stretch_for "$1") LOSS=$1
+    CE_MAX_LOSS=$LOSS CE_MAX_STRETCH_LOSS=$LOW_LOSS
+}
+
+# move_limits LOSS WHY: --flexible sets this file's limits to LOSS and has every
+# block searched again. Kept in the work folder with what is known so far
+# (FLEX_LO: the loosest limit found too strict; FLEX_HI: the strictest found
+# to save enough; 0: none yet), for a resume. (Blocks first: cut short in
+# between, they are only searched again, from the tries.)
+move_limits() {
+    local how=raised
+    awk -v n="$1" -v l="$LOSS" 'BEGIN { exit !(n < l) }' && how=lowered
+    ce_reopen
+    printf '%s %s %s\n' "$1" "$FLEX_LO" "$FLEX_HI" >"$CE_DIR/limits.tmp" &&
+        ce_commit "$CE_DIR/limits.tmp" "$CE_DIR/limits" || return 1
+    set_limits "$1"
+    log "  --flexible: $2; limits $how to loss <= $LOSS, worst 2 s <= $LOW_LOSS"
+}
+
+# can_loosen: --flexible has room left.
+can_loosen() { [ "$FLEXIBLE" = yes ] && awk -v l="$LOSS" -v f="$FLEX_MAX_LOSS" 'BEGIN { exit !(l < f) }'; }
+# loosened: the limits are looser than the ones asked for.
+loosened() { awk -v l="$LOSS" -v m="$MAX_LOSS" 'BEGIN { exit !(l > m) }'; }
+# can_tighten BYTES VBPS DURATION: the limits were raised further than it took:
+# the video is over FLEX_SLACK percent smaller than it has to be, and limits
+# strict enough to matter are untried.
+can_tighten() {
+    [ "$FLEXIBLE" = yes ] && loosened &&
+        awk -v t="$1" -v b="$2" -v d="$3" -v m="$MIN_SAVING" -v s="$FLEX_SLACK" -v l="$LOSS" -v lo="$FLEX_LO" \
+            'BEGIN { exit !(t < b * d / 8 * (1 - m / 100) * (1 - s / 100) && l - lo > 0.3001) }'
+}
+
+# target_bps VBPS: the most MIN_SAVING allows. With --flexible the limits are
+# raised for a little less (3 %), since estimates miss.
+target_bps() { calc "int($1 * (1 - $MIN_SAVING / 100) * $([ "$FLEXIBLE" = yes ] && echo 0.97 || echo 1))"; }
+
+# limits_by_blocks VBPS N: after a search of all N blocks that came out too big
+# or needlessly small: moves the limits to what the blocks' own tries say it
+# takes, between FLEX_LO and FLEX_HI. Each round at least a quarter of that
+# range goes, so it ends.
+limits_by_blocks() {
+    local i f q tries="" need l why="the blocks come out too big to save $MIN_SAVING%"
+    for ((i = 0; i < $2; i++)); do
+        ce_block "$i"
+        for f in "$CE_DIR/b$i".q*.res; do
+            q=${f##*.q}; q=${q%.res}
+            tries+="$i $q $(cut -d' ' -f2-6 "$f") $CE_SECS"$'\n'
+        done
+    done
+    read -r _ need _ < <(printf '%s' "$tries" |
+        (CE_MAX_LOSS=$MAX_LOSS CE_MAX_STRETCH_LOSS=$MAX_LOW_LOSS
+         ce_sample_estimate "$Q_MIN" "$Q_MAX" "$(target_bps "$1")" "$FLEX_MAX_LOSS"))
+    [ "$FLEX_HI" != "$LOSS" ] || why="the blocks come out smaller than saving $MIN_SAVING% takes"
+    l=$(awk -v n="${need:-none}" -v lo="$FLEX_LO" -v hi="$FLEX_HI" -v now="$LOSS" -v m="$MAX_LOSS" -v f="$FLEX_MAX_LOSS" 'BEGIN {
+        x = (n == "none" ? f : n + 0)
+        if (hi > 0 && hi - lo <= 0.3001) x = hi
+        else if (hi > 0) {
+            # Nothing strict tried yet: as asked for is a try too.
+            a = (lo > 0 ? lo + (hi - lo) / 4 : m); b = hi - (hi - (lo > 0 ? lo : m)) / 4
+            if (x < a) x = a; if (x > b) x = b
+            x = int(x * 10 + 0.5) / 10; if (x < m) x = m
+            if (x >= hi) x = (lo > 0 ? (lo + hi) / 2 : m)
+        } else { if (x < now + 0.3) x = now + 0.3; if (x > f) x = f }
+        printf "%.4g", x }')
+    move_limits "$l" "$why"
+}
+
+# sample_hopeless BPS VBPS [PERCENT]: an estimate of BPS is over what MIN_SAVING
+# allows of VBPS by more than PERCENT (SAMPLE_MARGIN).
 sample_hopeless() {
-    awk -v e="$1" -v b="$2" -v m="$MIN_SAVING" -v g="$SAMPLE_MARGIN" \
+    awk -v e="$1" -v b="$2" -v m="$MIN_SAVING" -v g="${3:-$SAMPLE_MARGIN}" \
         'BEGIN { exit !(e > b * (1 - m / 100) * (1 + g / 100)) }'
 }
 mbps() { awk -v b="$1" 'BEGIN { printf "%.1f", b / 1e6 }'; }
-sample_msg() { echo "by its samples the video would come to ~$(mbps "$1") Mb/s, and saving $MIN_SAVING% takes $(mbps "$(calc "$2 * (1 - $MIN_SAVING / 100)")"); the original stays"; }
+sample_msg() { echo "by its samples the video would come to ~$(mbps "$1") Mb/s$(flex_note), and saving $MIN_SAVING% takes $(mbps "$(calc "$2 * (1 - $MIN_SAVING / 100)")"); the original stays"; }
 
 # sample_film SRC VBPS DURATION: tries the samples and logs what they say.
-# Returns 3 when the file is to be left alone (verdict given), else 0: also
-# when they cannot be taken, for the blocks decide anyway.
+# With --flexible, raises the limits when they say so. Returns 3 when the file
+# is to be left alone (verdict given), 1 when the work folder cannot be written,
+# else 0: also when the samples cannot be taken, for the blocks decide anyway.
 sample_film() {
-    local n k q q2 fps tries="" est times x
+    local n k q q2 fps tries="" est need est_cap x cap=6
     [ "$SAMPLE" = yes ] && [ -n "$2" ] && [ -n "$3" ] || return 0
-    # Blocks done already: the film was let through before.
-    ! compgen -G "$CE_DIR/b*.done" >/dev/null || return 0
+    # Blocks done already, or limits raised: the film was let through before.
+    ! compgen -G "$CE_DIR/b*.done" >/dev/null && [ ! -e "$CE_DIR/limits" ] || return 0
     n=$(ce_sample_plan "$3")
     [ "$n" -gt 0 ] || return 0
     fps=$(ffprobe -v error -select_streams v:0 -show_entries stream=avg_frame_rate -of json -- "$1" |
@@ -526,13 +619,25 @@ sample_film() {
             tries+="$k $x $(ce_result "s$k" "$x" 2) $(ce_result "s$k" "$x" 3) $(ce_result "s$k" "$x" 4) $(ce_result "s$k" "$x" 5) $(ce_result "s$k" "$x" 6) $CE_SECS"$'\n'
         done
     done
-    read -r est times < <(printf '%s' "$tries" | ce_sample_estimate "$Q_MIN" "$Q_MAX" "$(calc "int($2 * (1 - $MIN_SAVING / 100))")")
+    # Past ~6 points the loss starts to be seen.
+    [ "$FLEXIBLE" = no ] || cap=$FLEX_MAX_LOSS
+    read -r est need est_cap < <(printf '%s' "$tries" | ce_sample_estimate "$Q_MIN" "$Q_MAX" "$(target_bps "$2")" "$cap")
     [[ $est =~ ^[0-9]+$ ]] || { log "  the samples gave no estimate; going on without them"; return 0; }
     log "  by the samples: ~$(mbps "$est") Mb/s within the limits, now $(mbps "$2")"
+    if [ "$FLEXIBLE" = yes ]; then
+        sample_hopeless "$est" "$2" 0 || return 0
+        # Too much even at the last limit, but not by far: worth trying.
+        if [ "$need" = none ] && ! sample_hopeless "$est_cap" "$2"; then need=$cap; fi
+        if [ "$need" != none ]; then
+            move_limits "$need" "too big by the samples to save $MIN_SAVING%" || return 1
+            return 0
+        fi
+        est=$est_cap
+    fi
     sample_hopeless "$est" "$2" || return 0
-    # Past ~6 points the loss starts to be seen.
-    if [ "$times" != none ] && awk -v l="$MAX_LOSS" -v t="$times" 'BEGIN { exit !(l * t <= 6) }'; then
-        log "  limits that might save enough, by the samples: --max-loss $(calc "int($MAX_LOSS * $times * 10 + 0.999) / 10") --max-low-loss $(awk -v m="$MAX_LOW_LOSS" -v t="$times" 'BEGIN { x = m * t; if (x > 8) x = (m > 8 ? m : 8); print x }')"
+    if [ "$FLEXIBLE" = yes ]; then :
+    elif [ "$need" != none ]; then
+        log "  limits that might save enough, by the samples: --max-loss $need --max-low-loss $(ce_stretch_for "$need") (--flexible finds them by itself)"
     else
         log "  no limits under a visible loss (~6 points) would save enough, by the samples"
     fi
@@ -544,7 +649,9 @@ sample_film() {
 # encode in TMP, 2 after a dry run's block list, 3 when the file is to be left
 # alone (said why), 1 on failure.
 analyse() {
-    local src=$1 vbps=$2 dur=$3 n i q prev=$Q_START total=0 qs="" rescued="" n_rescued=0 max_rescued t0 spent=0 spent_frames=0 frames eta
+    local src=$1 vbps=$2 dur=$3 n i q prev=$Q_START total=0 qs="" rescued="" n_rescued=0 max_rescued rescue_low t0 spent=0 spent_frames=0 frames eta round_done
+    FLEX_LO=0 FLEX_HI=0
+    set_limits "$MAX_LOSS"
     ce_open "$src" "$SETTINGS" || { log "  cannot make the work folder beside the file"; return 1; }
     if [ -s "$CE_DIR/verdict" ]; then
         local kind data
@@ -567,7 +674,12 @@ analyse() {
         ce_open "$src" "$SETTINGS" || { log "  cannot make the work folder beside the file"; return 1; }
     fi
     [ "$CE_RESUMED" = no ] || log "  resuming earlier work"
-    if [ "$DRY_RUN" = no ]; then sample_film "$src" "$vbps" "$dur" || return 3; fi
+    if [ -s "$CE_DIR/limits" ]; then
+        read -r q FLEX_LO FLEX_HI <"$CE_DIR/limits"
+        set_limits "$q"
+        log "  --flexible had set the limits to loss <= $LOSS, worst 2 s <= $LOW_LOSS"
+    fi
+    if [ "$DRY_RUN" = no ]; then sample_film "$src" "$vbps" "$dur" || return $?; fi
     log "  finding shot changes..."
     ce_scan || { log "  the scan failed"; return 1; }
     ce_plan "$BLOCK_SECONDS" || { log "  could not plan the blocks"; return 1; }
@@ -582,52 +694,72 @@ analyse() {
         return 2
     fi
     dyn_prepare "$src" "$CE_DIR" "$(ce_frame_count)" || return 1
-    log "  searching $CE_QNAME $Q_MIN-$Q_MAX ($ENC_TITLE): loss <= $MAX_LOSS, worst 2 s <= $MAX_LOW_LOSS, banding <= $CAMBI_MAX; 1 frame in $MEASURE_EVERY"
+    log "  searching $CE_QNAME $Q_MIN-$Q_MAX ($ENC_TITLE): loss <= $LOSS, worst 2 s <= $LOW_LOSS, banding <= $CAMBI_MAX; 1 frame in $MEASURE_EVERY"
     frames=$(ce_frame_count)
-    max_rescued=$((n * RESCUE_PCT / 100))
-    [ "$max_rescued" -ge 1 ] || max_rescued=1
-    local rescue_low
-    # Never tighter than the limit the other blocks have.
-    rescue_low=$(awk -v r="$RESCUE_LOW_LOSS" -v l="$MAX_LOW_LOSS" 'BEGIN { print (r > l ? r : l) }')
-    awk -v r="$RESCUE_LOSS" -v l="$MAX_LOSS" 'BEGIN { exit !(r > l) }' || max_rescued=0
-    for ((i = 0; i < n; i++)); do
-        ce_block "$i"
-        q=$(ce_chosen "$i") eta=""
-        if [ -z "$q" ] || { [ "$q" = none ] && [ "$n_rescued" -lt "$max_rescued" ]; }; then
-            log "    block $((i + 1))/$n: $(mmss "$CE_T0") +$(printf '%.0f' "$CE_SECS") s"
-            t0=$(date +%s)
-            ce_self "$i" || { log "  could not score the original"; return 1; }
-            if [ -z "$q" ]; then
-                ce_search "$i" "$prev" "$Q_MIN" "$Q_MAX" || { log "  the search broke off"; return 1; }
-                q=$(ce_chosen "$i")
+    # One round, unless --flexible moves the limits on the way.
+    while :; do
+        prev=$Q_START total=0 qs="" rescued="" n_rescued=0 spent=0 spent_frames=0 round_done=yes
+        max_rescued=$((n * RESCUE_PCT / 100))
+        [ "$max_rescued" -ge 1 ] || max_rescued=1
+        # Never tighter than the limit the other blocks have.
+        rescue_low=$(awk -v r="$RESCUE_LOW_LOSS" -v l="$LOW_LOSS" 'BEGIN { print (r > l ? r : l) }')
+        awk -v r="$RESCUE_LOSS" -v l="$LOSS" 'BEGIN { exit !(r > l) }' || max_rescued=0
+        for ((i = 0; i < n; i++)); do
+            ce_block "$i"
+            q=$(ce_chosen "$i") eta=""
+            if [ -z "$q" ] || { [ "$q" = none ] && [ "$n_rescued" -lt "$max_rescued" ]; }; then
+                log "    block $((i + 1))/$n: $(mmss "$CE_T0") +$(printf '%.0f' "$CE_SECS") s"
+                t0=$(date +%s)
+                ce_self "$i" || { log "  could not score the original"; return 1; }
+                if [ -z "$q" ]; then
+                    ce_search "$i" "$prev" "$Q_MIN" "$Q_MAX" || { log "  the search broke off"; return 1; }
+                    q=$(ce_chosen "$i")
+                fi
+                if [ "$q" = none ] && [ "$n_rescued" -lt "$max_rescued" ]; then
+                    log "      fails even at $CE_QNAME $Q_MIN; rescue $((n_rescued + 1)) of at most $max_rescued, with loss <= $RESCUE_LOSS, worst 2 s <= $rescue_low"
+                    ce_rescue "$i" "$RESCUE_LOSS" "$rescue_low" "$Q_MIN" "$Q_MAX" || { log "  the search broke off"; return 1; }
+                    q=$(ce_chosen "$i")
+                fi
+                # Time left: the frames still to search at this run's pace so
+                # far (blocks resumed from an earlier run took no time here).
+                spent=$((spent + $(date +%s) - t0)) spent_frames=$((spent_frames + CE_LEN))
+                eta=$(eta_text "$spent" "$spent_frames" "$((frames - CE_START - CE_LEN))")
             fi
-            if [ "$q" = none ] && [ "$n_rescued" -lt "$max_rescued" ]; then
-                log "      fails even at $CE_QNAME $Q_MIN; rescue $((n_rescued + 1)) of at most $max_rescued, with loss <= $RESCUE_LOSS, worst 2 s <= $rescue_low"
-                ce_rescue "$i" "$RESCUE_LOSS" "$rescue_low" "$Q_MIN" "$Q_MAX" || { log "  the search broke off"; return 1; }
-                q=$(ce_chosen "$i")
+            if [ "$q" = none ]; then
+                if can_loosen; then
+                    FLEX_LO=$LOSS
+                    move_limits "$(awk -v l="$LOSS" -v f="$FLEX_MAX_LOSS" -v hi="$FLEX_HI" 'BEGIN { l *= 1.5; if (l > f) l = f; printf "%.3g", (hi > 0 ? hi : l) }')" "block $((i + 1)) fails the limits even at $CE_QNAME $Q_MIN" || return 1
+                    round_done=no; break
+                fi
+                local why=""
+                if ce_rescued "$i"; then why=", and the looser ones of a rescue"
+                elif [ "$n_rescued" -gt 0 ]; then why=", after $n_rescued rescued (the most for $n blocks)"; fi
+                verdict limits - "block $((i + 1)) fails the limits even at $CE_QNAME $Q_MIN$why; the original stays"
+                return 3
             fi
-            # Time left: the frames still to search at this run's pace so
-            # far (blocks resumed from an earlier run took no time here).
-            spent=$((spent + $(date +%s) - t0)) spent_frames=$((spent_frames + CE_LEN))
-            eta=$(eta_text "$spent" "$spent_frames" "$((frames - CE_START - CE_LEN))")
-        fi
-        if [ "$q" = none ]; then
-            local why=""
-            if ce_rescued "$i"; then why=", and the looser ones of a rescue"
-            elif [ "$n_rescued" -gt 0 ]; then why=", after $n_rescued rescued (the most for $n blocks)"; fi
-            verdict limits - "block $((i + 1)) fails the limits even at $CE_QNAME $Q_MIN$why; the original stays"
+            if ce_rescued "$i"; then n_rescued=$((n_rescued + 1)); rescued+="${rescued:+ }$((i + 1))"; fi
+            local bytes
+            bytes=$(ce_result "$i" "$q" 6)
+            log "    block $((i + 1))/$n -> $CE_QNAME $q, $(awk -v b="$bytes" -v s="$CE_SECS" 'BEGIN { printf "%.1f", b * 8 / s / 1e6 }') Mb/s${eta:+; $eta}"
+            total=$((total + bytes)); qs+="${qs:+ }$q"; prev=$q
+        done
+        [ "$round_done" = yes ] || continue
+        if ! saving_ok "$total" "$vbps" "$dur"; then
+            if can_loosen; then
+                FLEX_LO=$LOSS
+                limits_by_blocks "$vbps" "$n" || return 1
+                continue
+            fi
+            verdict saving "$total" "$(saving_msg "$total")"
             return 3
         fi
-        if ce_rescued "$i"; then n_rescued=$((n_rescued + 1)); rescued+="${rescued:+ }$((i + 1))"; fi
-        local bytes
-        bytes=$(ce_result "$i" "$q" 6)
-        log "    block $((i + 1))/$n -> $CE_QNAME $q, $(awk -v b="$bytes" -v s="$CE_SECS" 'BEGIN { printf "%.1f", b * 8 / s / 1e6 }') Mb/s${eta:+; $eta}"
-        total=$((total + bytes)); qs+="${qs:+ }$q"; prev=$q
+        if can_tighten "$total" "$vbps" "$dur"; then
+            FLEX_HI=$LOSS
+            limits_by_blocks "$vbps" "$n" || return 1
+            continue
+        fi
+        break
     done
-    if ! saving_ok "$total" "$vbps" "$dur"; then
-        verdict saving "$total" "$(saving_msg "$total")"
-        return 3
-    fi
     # Room for the joined file: the chosen blocks plus every other stream.
     local src_size need
     src_size=$(stat -c %s -- "$src")
@@ -636,7 +768,7 @@ analyse() {
         'BEGIN { v = (b == "" ? 0 : b * d / 8); j = t + s - v; n = j + m + (k ? j + t : 0); printf "%.0f", (n < 0 ? 0 : n) }')
     space_ok "$need" "$(dirname -- "$TMP")" "the join" || return 1
     log "  joining $n blocks: video $(human "$total"), ~$(calc "int($total * 8 / $dur / 100000) / 10") Mb/s"
-    TAG="v$TAG_VERSION; $ENC_TITLE; $CE_QNAME per block: $qs; limits loss<=$MAX_LOSS 2s<=$MAX_LOW_LOSS banding<=$CAMBI_MAX;${rescued:+ rescued blocks $rescued (loss<=$RESCUE_LOSS 2s<=$rescue_low);} 1/$MEASURE_EVERY frames; $(date +%F)"
+    TAG="v$TAG_VERSION; $ENC_TITLE; $CE_QNAME per block: $qs; limits loss<=$LOSS 2s<=$LOW_LOSS banding<=$CAMBI_MAX$(! loosened || echo " (flexible, from $MAX_LOSS and $MAX_LOW_LOSS)");${rescued:+ rescued blocks $rescued (loss<=$RESCUE_LOSS 2s<=$rescue_low);} 1/$MEASURE_EVERY frames; $(date +%F)"
     CURRENT_TMP=$TMP
     ce_join "$TMP" "$TAG" || { rm -f -- "$TMP"; CURRENT_TMP=""; log "  joining failed"; return 1; }
     EXPECT_FRAMES=$(ce_frame_count)
@@ -645,6 +777,7 @@ analyse() {
 
 # ------------------------------------------------------------------ per file
 
+LOSS=$MAX_LOSS LOW_LOSS=$MAX_LOW_LOSS FLEX_LO=0 FLEX_HI=0   # the limits for the file at hand: set_limits, move_limits
 DONE=0 SKIPPED=0 FAILED=0 SAVED=0 VHEIGHT=0 TMP="" TAG="" EXPECT_FRAMES="" STATIC_JSON='{"master":null,"cll":null}'
 # Dynamic metadata kept: KEEP_DV keep | convert (profile 7) | fromhp (made
 # from HDR10+) | ""; KEEP_HP yes | ""; DYN_RPU and DYN_JSON their files.

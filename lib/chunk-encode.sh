@@ -366,6 +366,22 @@ _ce_block_slope() {
     printf '%s\n' "$slope"
 }
 
+# _ce_rejudge I: block I's tries on disk, passed or failed by the limits as they
+# are now: they may have been looser or tighter when a try was made.
+_ce_rejudge() {
+    local i=$1 f
+    for f in "$CE_DIR/b$i".q*.res; do
+        [ -e "$f" ] || continue
+        awk -v ml="$CE_MAX_LOSS" -v ms="$CE_MAX_STRETCH_LOSS" \
+            '{ $1 = ($2 <= ml && $3 <= ms && $4 <= $5 ? "pass" : "fail"); print }' "$f" >"$f.tmp" &&
+            ce_commit "$f.tmp" "$f" || return 1
+    done
+}
+
+# ce_reopen: every block is to be searched again (the limits changed). The
+# tries stay, so only settings not tried yet are encoded and measured.
+ce_reopen() { rm -f -- "$CE_DIR"/b*.done "$CE_DIR"/b*.rescued; }
+
 # ce_search I GUESS MIN MAX: the highest Q in MIN..MAX whose encode passes,
 # starting at GUESS (the secant search above). Sets CE_Q, or leaves it empty
 # when not even MIN passes. Logs one line per try.
@@ -373,6 +389,7 @@ ce_search() {
     local i=$1 q=$2 min=$3 max=$4 slope verb qa qb pass
     [ "$q" -ge "$min" ] || q=$min
     [ "$q" -le "$max" ] || q=$max
+    _ce_rejudge "$i" || return 1
     slope=$(_ce_block_slope "$i")
     while :; do
         ce_try "$i" "$q" || return 1
@@ -390,7 +407,7 @@ ce_search() {
         fi
     done
     CE_Q=$pass
-    # A try made before (ce_rescue) may have lost its encode.
+    # A try made before (ce_rescue, ce_reopen) may have lost its encode.
     [ -z "$pass" ] || ce_encode "$i" "$pass" || return 1
     # Only the chosen encode is kept (the results stay: the next block's
     # first step, and a resume, read them).
@@ -405,18 +422,12 @@ ce_search() {
 
 # ce_rescue I LOSS STRETCH MIN MAX: a second search for block I, which failed
 # even at MIN, with looser limits (CE_MAX_LOSS, CE_MAX_STRETCH_LOSS; banding
-# stays as it is). Its tries so far are judged again, not measured again. Sets
+# stays as it is). Its tries so far are not measured again. Sets
 # CE_Q like ce_search; the block is marked (ce_rescued) from the start, so an
 # interrupted rescue is taken up again.
 ce_rescue() {
-    local i=$1 min=$4 max=$5 f CE_MAX_LOSS=$2 CE_MAX_STRETCH_LOSS=$3
+    local i=$1 min=$4 max=$5 CE_MAX_LOSS=$2 CE_MAX_STRETCH_LOSS=$3
     : >"$CE_DIR/b$i.rescued.tmp" && ce_commit "$CE_DIR/b$i.rescued.tmp" "$CE_DIR/b$i.rescued" || return 1
-    for f in "$CE_DIR/b$i".q*.res; do
-        [ -e "$f" ] || continue
-        awk -v ml="$CE_MAX_LOSS" -v ms="$CE_MAX_STRETCH_LOSS" \
-            '{ $1 = ($2 <= ml && $3 <= ms && $4 <= $5 ? "pass" : "fail"); print }' "$f" >"$f.tmp" &&
-            ce_commit "$f.tmp" "$f" || return 1
-    done
     ce_search "$i" "$min" "$min" "$max"
 }
 
@@ -455,31 +466,42 @@ ce_sample_try() {
     rm -f -- "$CE_DIR/bs$1.q$2.mkc"
 }
 
-# ce_sample_estimate MIN MAX TARGET: reads the samples' tries, "K Q loss
-# stretch cambi limit bytes seconds" per line, two a sample. Prints "BPS TIMES":
-# the bitrate the video would come to with every sample at the highest quality
-# setting in MIN..MAX that keeps the limits, and how many times larger the
-# loss limits would have to be for it to come to TARGET b/s ("none" past 6).
-# The worst stretch's grows to 8 at most: more would be plain to see.
+# ce_stretch_for LOSS: the worst-stretch limit that goes with an average limit
+# loosened to LOSS: it grows as much, but to 8 at most (or what it is already):
+# more would be plain to see.
+ce_stretch_for() {
+    awk -v l="$1" -v ml="$CE_MAX_LOSS" -v ms="$CE_MAX_STRETCH_LOSS" \
+        'BEGIN { m = ms * l / ml; if (m > 8) m = (ms > 8 ? ms : 8); printf "%.4g\n", m }'
+}
+
+# ce_sample_estimate MIN MAX TARGET CAP: reads the tries of samples (or blocks),
+# "K Q loss stretch cambi limit bytes seconds" per line, two or more each. Prints "BPS
+# LOSS BPS_CAP": the bitrate the video would come to with each at the highest
+# quality setting in MIN..MAX that keeps the limits; the average loss limit
+# (to 0.1, at most CAP, else "none") with which it would come to TARGET b/s, the
+# worst stretch's following it (ce_stretch_for); and the bitrate at CAP.
 # As the search does, log(distance from the limits) is taken as a straight line
 # in Q; so is log(bytes).
 ce_sample_estimate() {
-    awk -v min="$1" -v max="$2" -v target="$3" -v ml="$CE_MAX_LOSS" -v ms="$CE_MAX_STRETCH_LOSS" -v slope="$CE_SLOPE" '
+    sort -k1,1n -k2,2n | awk -v min="$1" -v max="$2" -v target="$3" -v cap="$4" -v ml="$CE_MAX_LOSS" -v ms="$CE_MAX_STRETCH_LOSS" -v slope="$CE_SLOPE" '
         function lg(r) { return log(r > 0.01 ? r : 0.01) }
         function dist(j, x,    r, v, m) {
-            m = ms * x; if (m > 8) m = (ms > 8 ? ms : 8)
-            r = L[j] / (ml * x); v = S[j] / m; if (v > r) r = v
+            m = ms * x / ml; if (m > 8) m = (ms > 8 ? ms : 8)
+            r = L[j] / x; v = S[j] / m; if (v > r) r = v
             return lg(C[j] > r ? C[j] : r)
         }
-        function bps(x,    k, a, b, sl, g, q, sb, bits, secs) {
+        function bps(x,    k, a, b, i, sl, g, q, sb, bits, secs) {
             for (k in first) {
-                a = first[k]; b = last[k]; sl = slope; sb = 0
+                # The two tries the limits are crossed between, else the
+                # lowest and the highest.
+                a = first[k]; b = last[k]
+                for (i = first[k]; i < last[k]; i++) if (dist(i, x) <= 0 && dist(i + 1, x) > 0) { a = i; b = i + 1 }
+                sl = slope; sb = 0
                 if (a != b) {
                     sl = (dist(b, x) - dist(a, x)) / (Q[b] - Q[a]); if (sl < 0.01) sl = slope
                     sb = (B[b] - B[a]) / (Q[b] - Q[a]); if (sb > 0) sb = 0
                 }
-                g = Q[a] - dist(a, x) / sl
-                q = int(g); if (q > g) q--
+                g = Q[a] - dist(a, x) / sl + 1e-6; q = int(g); if (q > g) q--
                 if (q < min) q = min; if (q > max) q = max
                 bits += 8 * exp(B[a] + sb * (q - Q[a])); secs += T[a]
             }
@@ -489,8 +511,9 @@ ce_sample_estimate() {
           if (!($1 in first)) first[$1] = NR; last[$1] = NR }
         END {
             if (!NR) exit 1
-            for (x = 1; x <= 6.001; x += 0.05) if (bps(x) <= target) break
-            printf "%.0f %s\n", bps(1), (x <= 6.001 ? sprintf("%.2f", x) : "none")
+            need = (bps(ml) <= target ? ml : "none")
+            for (t = int(ml * 10) + 1; need == "none" && t / 10 <= cap + 1e-9; t++) if (bps(t / 10) <= target) need = t / 10
+            printf "%.0f %s %.0f\n", bps(ml), need, bps(cap > ml ? cap : ml)
         }'
 }
 
